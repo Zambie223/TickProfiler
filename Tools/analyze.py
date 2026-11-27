@@ -253,7 +253,8 @@ def report(data, say):
         if render:
             say(f"- Renderer: {render.get('rhi', '?')} on {render.get('adapter', '?')} (driver {render.get('driver', '?')}), {render.get('resolution', '?')}, "
                 f"screen percentage {render.get('r.ScreenPercentage', '?')}, DLSS {render.get('r.NGX.DLSS.Enable', 'n/a')}, FSR {render.get('r.FidelityFX.FSR.Enabled', 'n/a')}, "
-                f"XeSS {render.get('r.XeSS.Enabled', 'n/a')}, frame generation {render.get('r.Streamline.DLSSG.Enable', 'n/a')}")
+                f"XeSS {render.get('r.XeSS.Enabled', 'n/a')}, frame generation {render.get('r.Streamline.DLSSG.Enable', 'n/a')} "
+                "(when the world started; the game may apply its own settings a moment later: see 'render settings' under Marks)")
         if session.get("net_server_max_tick_rate"):
             say(f"- Connected to a server whose tick rate setting is {session.get('net_server_max_tick_rate')} Hz (the server's, not this game's target).")
     else:

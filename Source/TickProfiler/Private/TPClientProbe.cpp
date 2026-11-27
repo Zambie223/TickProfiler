@@ -148,12 +148,12 @@ namespace
 		{
 			if (IsRunningDedicatedServer())
 			{
-				Ar.PROBE_LOG(TEXT("The client probe needs a rendering client."));
+				Ar.Log(TEXT("The client probe needs a rendering client."));
 				return;
 			}
 			if (bRunning)
 			{
-				Ar.PROBE_LOG(TEXT("The client probe is already running."));
+				Ar.Log(TEXT("The client probe is already running."));
 				return;
 			}
 			bQuit = bInQuit;

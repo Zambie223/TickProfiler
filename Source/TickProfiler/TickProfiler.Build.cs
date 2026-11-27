@@ -44,7 +44,15 @@ public class TickProfiler : ModuleRules
 			"Projects", // IPluginManager, for the mod's own version
 		});
 
-		// Development aids: busy/stall test commands. Set to 0 for every public release.
-		PublicDefinitions.Add("TICKPROFILER_DEV_COMMANDS=0");
+		// Development aids: busy/stall test commands and the client probe. false for every public release.
+		const bool DevCommands = true;
+		PublicDefinitions.Add("TICKPROFILER_DEV_COMMANDS=" + (DevCommands ? "1" : "0"));
+		if (DevCommands) {
+			// The client probe (TPClientProbe.cpp) reads RHI globals and the DXGI memory budget.
+			PrivateDependencyModuleNames.Add("RHI");
+			if (Target.Platform == UnrealTargetPlatform.Win64) {
+				PublicSystemLibraries.Add("dxgi.lib");
+			}
+		}
 	}
 }

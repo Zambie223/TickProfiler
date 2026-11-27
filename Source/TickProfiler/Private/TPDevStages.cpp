@@ -37,7 +37,8 @@ namespace
 		{TEXT("base"), 20.0, TEXT("")},
 		{TEXT("rbusy8"), 20.0, TEXT("TickProfiler.DevRenderBusy 8")},
 		{TEXT("gpu100"), 20.0, TEXT("TickProfiler.DevRenderBusy 0;r.NGX.DLSS.Enable 0;r.ScreenPercentage 100")},
-		{TEXT("gpu150"), 20.0, TEXT("r.ScreenPercentage 150")},
+		// 200% is TAA's upper limit (kMaxTAAUpsampleResolutionFraction). 150% left the GPU idle in the 1280x720 test window.
+		{TEXT("gpu200"), 20.0, TEXT("r.ScreenPercentage 200")},
 		{TEXT("fps20"), 20.0, TEXT("r.ScreenPercentage 100;t.MaxFPS 20")},
 		{TEXT("busy10"), 20.0, TEXT("t.MaxFPS 0;TickProfiler.DevBusy 10")},
 		{TEXT("nested"), 6.0, TEXT("TickProfiler.DevBusy 0;TickProfiler.DevNestedFlush 50")},

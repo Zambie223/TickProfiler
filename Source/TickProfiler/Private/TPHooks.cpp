@@ -282,7 +282,9 @@ void FTickProfilerHooks::InstallClientHooks()
 		// UnrealEngine.h still declares a deprecated Sync(bool), so the overload is named explicitly.
 		SUBSCRIBE_METHOD_EXPLICIT(void(*)(FFrameEndSync::EFlushMode), FFrameEndSync::Sync, [](auto& Scope, FFrameEndSync::EFlushMode Mode)
 		{
-			if (IsInGameThread())
+			// Only the end-of-frame wait. FlushRenderingCommands also calls Sync (EFlushMode::Threads); that wait is timed
+			// as render_flush, and counting it here too made "waiting for the render side" include every flush.
+			if (IsInGameThread() && Mode == FFrameEndSync::EFlushMode::EndFrame)
 			{
 				FPhaseScope Phase(EPhase::RenderWait);
 				Scope(Mode);

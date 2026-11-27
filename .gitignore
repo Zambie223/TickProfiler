@@ -77,3 +77,7 @@ CHANGELOG.internal.md
 
 # Cygwin/MSYS crash dumps
 *.stackdump
+
+# Python bytecode caches
+__pycache__/
+*.pyc

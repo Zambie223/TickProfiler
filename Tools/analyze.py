@@ -174,9 +174,12 @@ def near_refresh(period_ms):
 
 
 def verdict(row, vsync_on):
-    """What limited this second's frame rate. Rules from the 2026-11-26 probe: when the game thread is the limit it
-    barely waits for the render side; when the render side is the limit the wait is large, and only a stage close to
-    the whole frame time is named as the cause."""
+    """What limited this second's frame rate. Rules from the 2026-11-26 probe and the 2026-11-27 stage runs: when the
+    game thread is the limit it barely waits for the render side; when the render side is the limit the wait is large.
+    A stage taking 85%+ of the frame is named outright. A render-side-limited frame also runs about 1.5 ms longer than
+    the GPU time even when the GPU is the limit (on the test PC the frame grew 1:1 with GPU time: +2.60 ms GPU gave
+    +2.66 ms frame), so a stage that is clearly the largest (60%+ of the frame and 1.25x the next) is named
+    "(probably)"."""
     period = num(row, "period_avg_ms")
     if period <= 0:
         return "?"
@@ -190,12 +193,12 @@ def verdict(row, vsync_on):
     if wait >= 0.15 * period:
         if vsync_on and near_refresh(period) and gpu < 0.85 * period:
             return "vsync"
-        if gpu >= 0.85 * period:
-            return "GPU"
-        if rt >= 0.85 * period:
-            return "render thread (CPU)"
-        if rhi >= 0.85 * period:
-            return "RHI thread (CPU)"
+        stages = sorted(((gpu, "GPU"), (rt, "render thread (CPU)"), (rhi, "RHI thread (CPU)")), reverse=True)
+        (best, name), (second, _) = stages[0], stages[1]
+        if best >= 0.85 * period:
+            return name
+        if best >= 0.60 * period and best >= 1.25 * second:
+            return name[:-1] + ", probably)" if name.endswith(")") else name + " (probably)"
         return "render pipeline (no single stage)"
     return "mixed"
 
@@ -319,8 +322,10 @@ def report(data, say):
             say("")
             say("How to read this: the game thread waits for the render side at the end of every frame. When that wait is near zero, "
                 "the game thread (game logic, Slate, scene setup) is the limit, and the phase and class tables below say where its time goes. "
-                "When the wait is large, the render side is the limit, and a stage is named only if it alone takes 85% or more of the frame. "
-                "\"render pipeline (no single stage)\" means every stage is shorter than the frame: the threads do not overlap fully. "
+                "When the wait is large, the render side is the limit. A stage taking 85% or more of the frame is named outright. "
+                "\"probably\" marks a stage that is clearly the largest (60%+ of the frame and 1.25x the next): even a GPU-limited frame runs a little "
+                "longer than the GPU time, because the GPU briefly waits for each new frame's work (about 1.5 ms on the test PC), so at high frame rates "
+                "the 85% mark is never reached. \"render pipeline (no single stage)\" means no stage stands out. "
                 "Lower settings or resolution usually still help, but no single stage is to blame. "
                 "With a frame cap the GPU can clock down, so its time then reads high without being the limit. Thread and GPU times are the engine's own; "
                 "the render side's trail the game thread by 1-2 frames.")

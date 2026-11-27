@@ -28,7 +28,7 @@ ATickProfilerPerfCommand::ATickProfilerPerfCommand()
 {
 	CommandName = TEXT("perf");
 	Aliases.Add(TEXT("tickprofiler"));
-	Usage = FText::FromString(TEXT("/perf [summary [N] | hitches [N] | net | status | settings | level <0-3> [minutes] | set <setting> <value> | mark <text> | snapshot]"));
+	Usage = FText::FromString(TEXT("/perf [summary [N] | hitches [N] | net | status | settings | level <0-3> [minutes] | set <setting> <value> | mark <text> | snapshot]; /perf client ... for your own PC's capture"));
 	MinNumberOfArguments = 0;
 	bOnlyUsableByPlayer = false;
 	bReplicates = false;
@@ -55,6 +55,12 @@ bool ATickProfilerPerfCommand::IsAllowed(UCommandSender* Sender)
 
 EExecutionStatus ATickProfilerPerfCommand::ExecuteCommand_Implementation(UCommandSender* Sender, const TArray<FString>& Arguments, const FString& Label)
 {
+	if (Arguments.Num() > 0 && Arguments[0].Equals(TEXT("client"), ESearchCase::IgnoreCase))
+	{
+		// "/perf client ..." is handled by the player's own copy of the mod (TPClient.cpp) before SML forwards the line
+		// here. Nothing to do on this side, for anyone; in single player this is the same process, so no second mark.
+		return EExecutionStatus::COMPLETED;
+	}
 	if (!IsAllowed(Sender))
 	{
 		Sender->SendChatMessage(TEXT("/perf is limited to server administrators (or the host)."), FLinearColor::Red);

@@ -42,17 +42,11 @@ public class TickProfiler : ModuleRules
 
 		PrivateDependencyModuleNames.AddRange(new string[] {
 			"Projects", // IPluginManager, for the mod's own version
+			"RHI", // the GPU frame time and adapter name (TPClient.cpp); DXGI is loaded at run time, not linked
 		});
 
-		// Development aids: busy/stall test commands and the client probe. false for every public release.
+		// Development aids: busy/stall test commands and the test stage driver. false for every public release.
 		const bool DevCommands = true;
 		PublicDefinitions.Add("TICKPROFILER_DEV_COMMANDS=" + (DevCommands ? "1" : "0"));
-		if (DevCommands) {
-			// The client probe (TPClientProbe.cpp) reads RHI globals and the DXGI memory budget.
-			PrivateDependencyModuleNames.Add("RHI");
-			if (Target.Platform == UnrealTargetPlatform.Win64) {
-				PublicSystemLibraries.Add("dxgi.lib");
-			}
-		}
 	}
 }

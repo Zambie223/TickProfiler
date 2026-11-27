@@ -21,6 +21,7 @@
 #include "ModLoading/ModLoadingLibrary.h"
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
+#include "TPClient.h"
 #include "TPHost.h"
 #include "TPOutput.h"
 #include "UObject/Package.h"
@@ -33,6 +34,16 @@ namespace TickProfiler
 		constexpr int32 MaxRecentHitches = 20;
 		constexpr int32 HitchTopClasses = 8;
 		constexpr int32 SnapshotTopClasses = 150;
+		/** A map load longer than this without its end being reported stops being excluded. */
+		constexpr double MaxLoadSeconds = 600.0;
+		/** Frame-time histogram: 2% wide bins, one line per minute. Percentiles from it are within 2%. */
+		constexpr double FrametimeBinRatio = 1.02;
+		constexpr double FrametimeIntervalSec = 60.0;
+
+		int32 FrametimeBin(const double Ms)
+		{
+			return FMath::FloorToInt32(FMath::Loge(FMath::Max(Ms, 0.05)) / FMath::Loge(FrametimeBinRatio));
+		}
 
 		/** Where a class comes from: "FactoryGame"/"Engine" for native code, "Game" for base-game Blueprints, else the mod reference. */
 		FString ClassOrigin(const UClass* Class)
@@ -136,7 +147,7 @@ namespace TickProfiler
 			const FSettingDef& Def = GetSettingDef(Setting);
 			if (Def.Kind == ESettingKind::Bool)
 			{
-				// The only switch is WriteFiles, which a launch parameter can only turn off.
+				// Switches (WriteFiles, ShaderHitchLog) can only be turned off by a launch parameter.
 				if (FParse::Param(CommandLine, Def.LaunchParam))
 				{
 					SetSettingValue(Settings, Setting, 0.0);
@@ -168,6 +179,8 @@ namespace TickProfiler
 			FramesHeader += FString::Printf(TEXT(",%s_avg_ms,%s_max_ms"), Column, Column);
 		}
 		FramesHeader += TEXT(",actor_gt_ms,actor_worker_ms,actor_ticks,comp_gt_ms,comp_worker_ms,comp_ticks,repl_ms,repl_actors,repl_kbits,gc_count,gc_ms,hitches,players,level");
+		// Rendering game only (0 on a dedicated server): the engine's per-thread and GPU frame times, shader hitches.
+		FramesHeader += TEXT(",gt_avg_ms,gt_max_ms,rt_avg_ms,rt_max_ms,rhi_avg_ms,rhi_max_ms,gpu_avg_ms,gpu_max_ms,shader_hitches,shader_hitch_frames,shader_hitch_max_ms");
 		SetFileHeader(EFile::Frames, FramesHeader);
 		SetFileHeader(EFile::Classes, TEXT("time_utc,uptime_s,window_s,kind,class,origin,total_ms_per_s,gt_ms_per_s,worker_ms_per_s,calls_per_s,avg_us,max_call_ms,max_frame_ms,kbits_per_s"));
 		SetFileHeader(EFile::Objects, TEXT("time_utc,uptime_s,window_s,kind,object,class,total_ms_per_s,calls_per_s,avg_us,max_call_ms,kbits_per_s"));
@@ -180,6 +193,8 @@ namespace TickProfiler
 		PostActorTickHandle = FWorldDelegates::OnWorldPostActorTick.AddRaw(this, &FCollector::OnWorldPostActorTick);
 		PreGCHandle = FCoreUObjectDelegates::GetPreGarbageCollectDelegate().AddRaw(this, &FCollector::OnPreGarbageCollect);
 		PostGCHandle = FCoreUObjectDelegates::GetPostGarbageCollect().AddRaw(this, &FCollector::OnPostGarbageCollect);
+		PreLoadMapHandle = FCoreUObjectDelegates::PreLoadMap.AddRaw(this, &FCollector::OnPreLoadMap);
+		PostLoadMapHandle = FCoreUObjectDelegates::PostLoadMapWithWorld.AddRaw(this, &FCollector::OnPostLoadMap);
 
 		UE_LOG(LogTickProfiler, Display, TEXT("Tick Profiler %s started at level %d (0 paused, 1 basic, 2 detailed, 3 extreme)"), *GetModVersion(), Settings.Level);
 	}
@@ -196,8 +211,11 @@ namespace TickProfiler
 		FWorldDelegates::OnWorldPostActorTick.Remove(PostActorTickHandle);
 		FCoreUObjectDelegates::GetPreGarbageCollectDelegate().Remove(PreGCHandle);
 		FCoreUObjectDelegates::GetPostGarbageCollect().Remove(PostGCHandle);
+		FCoreUObjectDelegates::PreLoadMap.Remove(PreLoadMapHandle);
+		FCoreUObjectDelegates::PostLoadMapWithWorld.Remove(PostLoadMapHandle);
 		if (bSessionStarted)
 		{
+			EmitFrametimes(FPlatformTime::Seconds());
 			Mark(TEXT("profiler shutting down"), TEXT("TickProfiler"));
 		}
 		FOutput::Get().StopSession();
@@ -218,6 +236,10 @@ namespace TickProfiler
 			}
 			SetSettingValue(Settings, Setting, New);
 			Mark(FString::Printf(TEXT("setting %s = %s"), Def.Key, *FormatSettingValue(Setting, GetSettingValue(Settings, Setting))), Source);
+		}
+		if (bSessionStarted)
+		{
+			Client::SetShaderHitchLog(Settings.bShaderHitchLog); // no-op on a dedicated server or when unchanged
 		}
 		ApplyEffectiveLevel();
 	}
@@ -285,6 +307,7 @@ namespace TickProfiler
 			double DiscardMs[NumPhases];
 			uint32 DiscardCalls[NumPhases];
 			DrainPhases(DiscardMs, DiscardCalls);
+			DrainGameThreadTimedMs();
 		}
 		BeginCycles = FPlatformTime::Cycles64();
 	}
@@ -365,6 +388,52 @@ namespace TickProfiler
 		}
 	}
 
+	void FCollector::OnPreLoadMap(const FString& MapName)
+	{
+		if (bLoading)
+		{
+			FinishLoad(); // an earlier load that never reported its end
+		}
+		const double Now = FPlatformTime::Seconds();
+		if (bSessionStarted && SecondFrames.Num() > 0)
+		{
+			EmitSecond(Now); // the frames before the load
+		}
+		bLoading = true;
+		bLoadEndPending = false;
+		LoadMapName = FPaths::GetBaseFilename(MapName);
+		LoadStartSeconds = Now;
+		LoadBlockingMs = 0.0;
+		LoadShaderHitches = 0;
+		LoadFrames = 0;
+	}
+
+	void FCollector::OnPostLoadMap(UWorld*)
+	{
+		if (bLoading)
+		{
+			bLoadEndPending = true; // the rest of this frame still belongs to the load
+		}
+	}
+
+	void FCollector::FinishLoad()
+	{
+		bLoading = false;
+		bLoadEndPending = false;
+		// The rate windows skip the load, so frames per second stay frames per second of play.
+		const double Now = FPlatformTime::Seconds();
+		const double Duration = Now - LoadStartSeconds;
+		SecondStart = Now;
+		SummaryStart += Duration;
+		WindowStart += Duration;
+		FrametimeStart += Duration;
+		if (bSessionStarted)
+		{
+			Mark(FString::Printf(TEXT("map load %s: %.1f s over %u frame(s), blocking loads %.1f s, %u shader hitches (not counted as frames or hitches)"),
+				*LoadMapName, Duration, LoadFrames, LoadBlockingMs / 1000.0, LoadShaderHitches), TEXT("TickProfiler"));
+		}
+	}
+
 	void FCollector::UpdateTarget()
 	{
 		TargetHz = 0.0;
@@ -378,6 +447,11 @@ namespace TickProfiler
 			{
 				TargetHz = Driver->GetNetServerMaxTickRate();
 			}
+		}
+		if (Client::IsActive())
+		{
+			// A game's own frame cap. A client's net driver still reports the server's tick rate setting, which is not this game's target.
+			TargetHz = Client::GetFrameCap();
 		}
 	}
 
@@ -401,10 +475,12 @@ namespace TickProfiler
 		bSessionStarted = true;
 		Role = IsRunningDedicatedServer() ? TEXT("server") : TEXT("game");
 		const double Now = FPlatformTime::Seconds();
-		SecondStart = SummaryStart = WindowStart = Now;
+		SecondStart = SummaryStart = WindowStart = FrametimeStart = Now;
 		NextNet = Now + 1.0;
 		NextSnapshot = Now + 60.0; // first snapshot after the world has settled
 		SummaryWorstSecondHz = 0.0;
+		Client::OnSessionStart(Settings.bShaderHitchLog);
+		Client::CheckRenderSettings(); // the first call records the starting values
 		if (Settings.bWriteFiles)
 		{
 			FOutput::Get().StartSession(Role, Settings.DiskCapMB * 1024 * 1024, Settings.bSampleHost);
@@ -488,6 +564,14 @@ namespace TickProfiler
 		const TSharedRef<FJsonObject> HostJson = MakeShared<FJsonObject>();
 		FHostSampler::DescribeStatic(*HostJson);
 		Root->SetObjectField(TEXT("host"), HostJson);
+		Root->SetNumberField(TEXT("target_hz"), TargetHz);
+		if (Client::IsActive())
+		{
+			// Values when this file was written; later changes are in marks.csv.
+			const TSharedRef<FJsonObject> RenderJson = MakeShared<FJsonObject>();
+			Client::DescribeRender(*RenderJson);
+			Root->SetObjectField(TEXT("render"), RenderJson);
+		}
 		TArray<TSharedPtr<FJsonValue>> Hooks;
 		for (const FString& Note : HookNotes)
 		{
@@ -607,7 +691,17 @@ namespace TickProfiler
 		{
 			TotalPhaseCalls[Index] += Frame.PhaseCalls[Index];
 		}
-		Frame.UntimedMs = FMath::Max(0.0, Frame.WorkMs - Frame.PhaseMs[static_cast<int32>(EPhase::WorldTick)] - Frame.PhaseMs[static_cast<int32>(EPhase::CoreTicker)]);
+		// Nested phases (a tick group in the world tick, a blocking load in an actor tick) count once here.
+		Frame.UntimedMs = FMath::Max(0.0, Frame.WorkMs - DrainGameThreadTimedMs());
+		if (Client::IsActive())
+		{
+			const Client::FFrameTimes Times = Client::ReadFrameTimes();
+			Frame.GameThreadMs = Times.GameMs;
+			Frame.RenderThreadMs = Times.RenderMs;
+			Frame.RhiThreadMs = Times.RhiMs;
+			Frame.GpuMs = Times.GpuMs;
+			Client::DrainShaderHitches(Frame.ShaderHitches, Frame.ShaderHitchMaxMs);
+		}
 		Frame.PhaseMs[static_cast<int32>(EPhase::ProfilerSelf)] += ProfilerSelfMs;
 		ProfilerSelfMs = 0.0;
 		for (int32 Kind = 0; Kind < NumObjKinds; ++Kind)
@@ -625,6 +719,25 @@ namespace TickProfiler
 		FrameGarbageCollections = 0;
 		FrameGarbageCollectMs = 0.0;
 
+		if (bLoading && !bLoadEndPending && Frame.EndSeconds - LoadStartSeconds > MaxLoadSeconds)
+		{
+			// The engine never reported the end of this load (a failed load may not); count frames again.
+			UE_LOG(LogTickProfiler, Warning, TEXT("Map load %s did not report its end within %.0f s; frames are counted again"), *LoadMapName, MaxLoadSeconds);
+			FinishLoad();
+		}
+		if (bLoading)
+		{
+			// A map load: counted as one span, not as frames or hitches.
+			++LoadFrames;
+			LoadBlockingMs += Frame.PhaseMs[static_cast<int32>(EPhase::BlockingLoad)];
+			LoadShaderHitches += Frame.ShaderHitches;
+			if (bLoadEndPending)
+			{
+				FinishLoad();
+			}
+			FrameClassCycles.Reset();
+			return;
+		}
 		if (!bSessionStarted || Level <= 0)
 		{
 			FrameClassCycles.Reset();
@@ -643,11 +756,17 @@ namespace TickProfiler
 		}
 
 		SecondFrames.Add(Frame);
+		++FrametimeBins.FindOrAdd(FrametimeBin(Frame.PeriodMs));
 		SummaryWork.Add(Frame.WorkMs);
 		++SummaryFrames;
 		SummaryIdleMs += Frame.IdleMs;
 		SummaryUntimedMs += Frame.UntimedMs;
 		SummaryUntimedMaxMs = FMath::Max(SummaryUntimedMaxMs, Frame.UntimedMs);
+		SummaryGameThreadMs += Frame.GameThreadMs;
+		SummaryRenderThreadMs += Frame.RenderThreadMs;
+		SummaryRhiThreadMs += Frame.RhiThreadMs;
+		SummaryGpuMs += Frame.GpuMs;
+		SummaryShaderHitches += Frame.ShaderHitches;
 		for (int32 Index = 0; Index < NumPhases; ++Index)
 		{
 			SummaryPhaseMs[Index] += Frame.PhaseMs[Index];
@@ -671,6 +790,10 @@ namespace TickProfiler
 		if (Now - SummaryStart >= Settings.SummaryIntervalSec)
 		{
 			EmitSummary();
+		}
+		if (Now - FrametimeStart >= FrametimeIntervalSec)
+		{
+			EmitFrametimes(Now);
 		}
 		if (Level >= 2 && Now >= NextNet)
 		{
@@ -719,10 +842,17 @@ namespace TickProfiler
 			Top.SetNum(HitchTopClasses);
 		}
 
-		FString Json = FString::Printf(TEXT("{\"time_utc\":\"%s\",\"uptime_s\":%.3f,\"frame\":%llu,\"work_ms\":%.2f,\"period_ms\":%.2f,\"idle_ms\":%.2f,\"threshold_ms\":%.1f,\"gc_count\":%u,\"gc_ms\":%.2f,\"untimed_ms\":%.2f,\"phases\":{"),
+		FString Json = FString::Printf(TEXT("{\"time_utc\":\"%s\",\"uptime_s\":%.3f,\"frame\":%llu,\"work_ms\":%.2f,\"period_ms\":%.2f,\"idle_ms\":%.2f,\"threshold_ms\":%.1f,\"gc_count\":%u,\"gc_ms\":%.2f,\"untimed_ms\":%.2f,"),
 			*Utc, Output.GetUptime(), Frame.FrameNumber, Frame.WorkMs, Frame.PeriodMs, Frame.IdleMs, GetHitchThresholdMs(), Frame.GarbageCollections, Frame.GarbageCollectMs, Frame.UntimedMs);
+		if (Client::IsActive())
+		{
+			// The render-side values are the engine's latest finished ones and may belong to the frame before.
+			Json += FString::Printf(TEXT("\"gt_ms\":%.2f,\"rt_ms\":%.2f,\"rhi_ms\":%.2f,\"gpu_ms\":%.2f,\"shader_hitches\":%u,\"shader_hitch_max_ms\":%.1f,"),
+				Frame.GameThreadMs, Frame.RenderThreadMs, Frame.RhiThreadMs, Frame.GpuMs, Frame.ShaderHitches, Frame.ShaderHitchMaxMs);
+		}
+		Json += TEXT("\"phases\":{");
 		// Untimed work leads the text when it is most of the hitch: the hooks then did not see where the frame went.
-		FString PhaseText = Frame.UntimedMs >= 0.5 * Frame.WorkMs ? FString::Printf(TEXT("UNTIMED (outside the world tick) %.1f, "), Frame.UntimedMs) : FString();
+		FString PhaseText = Frame.UntimedMs >= 0.5 * Frame.WorkMs ? FString::Printf(TEXT("UNTIMED (outside every timed phase) %.1f, "), Frame.UntimedMs) : FString();
 		for (int32 Index = 0; Index < Phases.Num(); ++Index)
 		{
 			const EPhase Phase = static_cast<EPhase>(Phases[Index].Value);
@@ -750,8 +880,26 @@ namespace TickProfiler
 		Json += TEXT("]}");
 		Output.Write(EFile::Hitches, MoveTemp(Json));
 
+		// Cause tags come first: a shader compile or a blocking load can stall the game thread inside any phase.
+		FString Tags;
+		if (Frame.ShaderHitches > 0)
+		{
+			Tags += FString::Printf(TEXT(" [SHADER %u, longest %.0f ms]"), Frame.ShaderHitches, Frame.ShaderHitchMaxMs);
+		}
+		if (Frame.PhaseMs[static_cast<int32>(EPhase::BlockingLoad)] >= 1.0)
+		{
+			Tags += FString::Printf(TEXT(" [LOAD %.0f ms]"), Frame.PhaseMs[static_cast<int32>(EPhase::BlockingLoad)]);
+		}
+		if (Frame.PhaseMs[static_cast<int32>(EPhase::RenderFlush)] >= 1.0)
+		{
+			Tags += FString::Printf(TEXT(" [RENDER FLUSH %.0f ms]"), Frame.PhaseMs[static_cast<int32>(EPhase::RenderFlush)]);
+		}
+		if (Frame.GarbageCollections)
+		{
+			Tags += TEXT(" [GC]");
+		}
 		const FString Text = FString::Printf(TEXT("HITCH %.0f ms (threshold %.0f)%s | phases ms: %s | top: %s"),
-			Frame.WorkMs, GetHitchThresholdMs(), Frame.GarbageCollections ? TEXT(" [GC]") : TEXT(""), *PhaseText, TopText.IsEmpty() ? (GetLevel() >= 2 ? TEXT("(no actor or component ticks timed in this frame)") : TEXT("(per-class data needs level 2)")) : *TopText);
+			Frame.WorkMs, GetHitchThresholdMs(), *Tags, *PhaseText, TopText.IsEmpty() ? (GetLevel() >= 2 ? TEXT("(no actor or component ticks timed in this frame)") : TEXT("(per-class data needs level 2)")) : *TopText);
 		RecentHitches.Add(FHitch{Utc, Output.GetUptime(), Frame.WorkMs, Text});
 		if (RecentHitches.Num() > MaxRecentHitches)
 		{
@@ -797,6 +945,8 @@ namespace TickProfiler
 		uint32 GcCount = 0;
 		double GcMs = 0;
 		int32 Hitches = 0;
+		double GtSum = 0, GtMax = 0, RtSum = 0, RtMax = 0, RhiSum = 0, RhiMax = 0, GpuSum = 0, GpuMax = 0, ShaderMaxMs = 0;
+		uint32 ShaderHitches = 0, ShaderFrames = 0;
 		const double Threshold = GetHitchThresholdMs();
 		for (const FFrameRecord& Frame : SecondFrames)
 		{
@@ -822,6 +972,17 @@ namespace TickProfiler
 			GcCount += Frame.GarbageCollections;
 			GcMs += Frame.GarbageCollectMs;
 			Hitches += Frame.WorkMs > Threshold ? 1 : 0;
+			GtSum += Frame.GameThreadMs;
+			GtMax = FMath::Max(GtMax, Frame.GameThreadMs);
+			RtSum += Frame.RenderThreadMs;
+			RtMax = FMath::Max(RtMax, Frame.RenderThreadMs);
+			RhiSum += Frame.RhiThreadMs;
+			RhiMax = FMath::Max(RhiMax, Frame.RhiThreadMs);
+			GpuSum += Frame.GpuMs;
+			GpuMax = FMath::Max(GpuMax, Frame.GpuMs);
+			ShaderHitches += Frame.ShaderHitches;
+			ShaderFrames += Frame.ShaderHitches > 0 ? 1 : 0;
+			ShaderMaxMs = FMath::Max(ShaderMaxMs, Frame.ShaderHitchMaxMs);
 		}
 		Work.Sort();
 		const double Hz = Frames / Elapsed;
@@ -848,9 +1009,22 @@ namespace TickProfiler
 				KindGt[Comp] / Frames, KindWorker[Comp] / Frames, KindCalls[Comp],
 				(KindGt[Repl] + KindWorker[Repl]) / Frames, KindCalls[Repl], ReplBits / 1000.0 / Elapsed,
 				GcCount, GcMs, Hitches, CountPlayers(TrackedWorld.Get()), GetLevel());
+			Row += FString::Printf(TEXT(",%.3f,%.2f,%.3f,%.2f,%.3f,%.2f,%.3f,%.2f,%u,%u,%.1f"),
+				GtSum / Frames, GtMax, RtSum / Frames, RtMax, RhiSum / Frames, RhiMax, GpuSum / Frames, GpuMax, ShaderHitches, ShaderFrames, ShaderMaxMs);
 			Output.Write(EFile::Frames, MoveTemp(Row));
 		}
 		SecondFrames.Reset();
+
+		if (Client::IsActive())
+		{
+			// Render settings and the frame cap change at any time in a game (the options menu, console).
+			const FString Changes = Client::CheckRenderSettings();
+			if (!Changes.IsEmpty())
+			{
+				UpdateTarget();
+				Mark(FString::Printf(TEXT("render settings: %s"), *Changes), TEXT("TickProfiler"));
+			}
+		}
 	}
 
 	void FCollector::TopClasses(const TMap<FStatKey, FClassStat>& Map, const int32 Count, TArray<const TPair<FStatKey, FClassStat>*>& Out)
@@ -942,8 +1116,9 @@ namespace TickProfiler
 			SummaryWork.Sort();
 			const double AvgHz = SummaryFrames / Window;
 			Lines.Add(FString::Printf(TEXT("=== Summary of the last %.0f s (%s, level %d, %d players) ==="), Window, *Role, GetLevel(), CountPlayers(World)));
-			Lines.Add(FString::Printf(TEXT("Tick rate %.1f Hz avg, worst second %.1f Hz%s. Frame work ms: avg %.1f, p50 %.1f, p95 %.1f, max %.1f. Idle (sleeping) %.1f ms/frame."),
-				AvgHz, SummaryWorstSecondHz, TargetHz > 0 ? *FString::Printf(TEXT(", target %.0f Hz"), TargetHz) : TEXT(""),
+			Lines.Add(FString::Printf(TEXT("%s %.1f %s avg, worst second %.1f%s. Frame work ms: avg %.1f, p50 %.1f, p95 %.1f, max %.1f. Idle (sleeping) %.1f ms/frame."),
+				Client::IsActive() ? TEXT("Frame rate") : TEXT("Tick rate"), AvgHz, Client::IsActive() ? TEXT("fps") : TEXT("Hz"), SummaryWorstSecondHz,
+				TargetHz <= 0 ? TEXT("") : Client::IsActive() ? *FString::Printf(TEXT(", frame cap %.0f"), TargetHz) : *FString::Printf(TEXT(", target %.0f Hz"), TargetHz),
 				[this] { double Sum = 0; for (const double W : SummaryWork) { Sum += W; } return Sum / SummaryWork.Num(); }(),
 				Percentile(SummaryWork, 0.5), Percentile(SummaryWork, 0.95), SummaryWork.Last(), SummaryIdleMs / SummaryFrames));
 
@@ -962,8 +1137,14 @@ namespace TickProfiler
 				PhaseLine += FString::Printf(TEXT(" %s %.2f (%.1f);"), GetPhaseName(static_cast<EPhase>(Phase.Value)), Phase.Key, SummaryPhaseMaxMs[Phase.Value]);
 			}
 			Lines.Add(PhaseLine);
-			Lines.Add(FString::Printf(TEXT("Untimed work (inside neither the world tick nor the core ticker): %.2f ms/frame avg, worst frame %.1f ms."),
+			Lines.Add(FString::Printf(TEXT("Untimed work (outside every timed phase): %.2f ms/frame avg, worst frame %.1f ms."),
 				SummaryUntimedMs / SummaryFrames, SummaryUntimedMaxMs));
+			if (Client::IsActive())
+			{
+				Lines.Add(FString::Printf(TEXT("Engine frame times, avg ms: game thread %.2f, render thread %.2f, RHI thread %.2f, GPU %.2f. Game thread waiting for the render side: %.2f ms/frame. Shader hitches: %u."),
+					SummaryGameThreadMs / SummaryFrames, SummaryRenderThreadMs / SummaryFrames, SummaryRhiThreadMs / SummaryFrames, SummaryGpuMs / SummaryFrames,
+					SummaryPhaseMs[static_cast<int32>(EPhase::RenderWait)] / SummaryFrames, SummaryShaderHitches));
+			}
 			if (!bReportedSilentPhases)
 			{
 				// Once per run: an installed hook whose phase never ran may be one the shipped build bypasses (inlined).
@@ -972,7 +1153,10 @@ namespace TickProfiler
 				for (int32 Index = 0; Index < NumPhases; ++Index)
 				{
 					const EPhase Phase = static_cast<EPhase>(Index);
-					if (TotalPhaseCalls[Index] == 0 && Phase != EPhase::SaveWorld && Phase != EPhase::ProfilerSelf)
+					// Saves, blocking loads and render flushes may simply not have happened yet; the frame stages only exist in a rendering game.
+					const bool bMayBeIdle = Phase == EPhase::SaveWorld || Phase == EPhase::ProfilerSelf || Phase == EPhase::BlockingLoad || Phase == EPhase::RenderFlush;
+					const bool bClientOnly = Phase == EPhase::RenderWait || Phase == EPhase::Slate || Phase == EPhase::ViewportDraw;
+					if (TotalPhaseCalls[Index] == 0 && !bMayBeIdle && !(bClientOnly && !Client::IsActive()))
 					{
 						Silent += FString::Printf(TEXT(" %s;"), GetPhaseColumn(Phase));
 					}
@@ -1017,6 +1201,8 @@ namespace TickProfiler
 		SummaryIdleMs = 0.0;
 		SummaryUntimedMs = 0.0;
 		SummaryUntimedMaxMs = 0.0;
+		SummaryGameThreadMs = SummaryRenderThreadMs = SummaryRhiThreadMs = SummaryGpuMs = 0.0;
+		SummaryShaderHitches = 0;
 		FMemory::Memzero(SummaryPhaseMs);
 		FMemory::Memzero(SummaryPhaseMaxMs);
 		SummaryWorstSecondHz = 0.0;
@@ -1024,6 +1210,30 @@ namespace TickProfiler
 		SummaryWorstHitchMs = 0.0;
 		SummaryWorstHitchUtc.Reset();
 		SummaryClasses.Reset();
+	}
+
+	void FCollector::EmitFrametimes(const double NowSeconds)
+	{
+		const double Span = NowSeconds - FrametimeStart;
+		FrametimeStart = NowSeconds;
+		if (FrametimeBins.Num() == 0)
+		{
+			return;
+		}
+		FOutput& Output = FOutput::Get();
+		if (Output.IsActive())
+		{
+			FrametimeBins.KeySort([](const int32 A, const int32 B) { return A < B; });
+			FString Bins;
+			for (const TPair<int32, uint32>& Pair : FrametimeBins)
+			{
+				Bins += FString::Printf(TEXT("%s\"%d\":%u"), Bins.IsEmpty() ? TEXT("") : TEXT(","), Pair.Key, Pair.Value);
+			}
+			// Frame period (what the player sees), map loads excluded. Bin i holds frames of bin_ratio^i to bin_ratio^(i+1) ms.
+			Output.Write(EFile::Frametimes, FString::Printf(TEXT("{\"time_utc\":\"%s\",\"uptime_s\":%.3f,\"span_s\":%.1f,\"bin_ratio\":%.2f,\"bins\":{%s}}"),
+				*FDateTime::UtcNow().ToIso8601(), Output.GetUptime(), Span, FrametimeBinRatio, *Bins));
+		}
+		FrametimeBins.Reset();
 	}
 
 	void FCollector::EmitNet()

@@ -12,6 +12,9 @@
 #include "FGPlayerController.h"
 #include "GameFramework/PlayerState.h"
 #include "Player/SMLRemoteCallObject.h"
+#include "Containers/Ticker.h"
+#include "RenderingThread.h"
+#include "RHICommandList.h"
 #include "TPTestActor.h"
 #endif
 
@@ -136,6 +139,14 @@ namespace
 		}));
 
 #if TICKPROFILER_DEV_COMMANDS
+	void BusyWaitMs(const double Ms)
+	{
+		const double End = FPlatformTime::Seconds() + Ms / 1000.0;
+		while (FPlatformTime::Seconds() < End)
+		{
+		}
+	}
+
 	FAutoConsoleCommandWithWorldArgsAndOutputDevice GDevBusyCommand(
 		TEXT("TickProfiler.DevBusy"),
 		TEXT("[dev] TickProfiler.DevBusy <ms per tick> [worker 0|1] [count] - spawns test actors that busy-wait every tick; 0 ms removes them."),
@@ -181,11 +192,81 @@ namespace
 		{
 			const double Ms = Args.Num() >= 1 ? FMath::Clamp(FCString::Atod(*Args[0]), 1.0, 10000.0) : 200.0;
 			FCollector::Get().Mark(FString::Printf(TEXT("dev: stalling the game thread for %.0f ms"), Ms), TEXT("dev"));
-			const double End = FPlatformTime::Seconds() + Ms / 1000.0;
-			while (FPlatformTime::Seconds() < End)
-			{
-			}
+			BusyWaitMs(Ms);
 			Ar.Log(TEXT("Stalled."));
+		}));
+
+	/** Render-thread load for the ground-truth test: every frame, one render command that busy-waits. */
+	double GRenderBusyMs = 0.0;
+	FTSTicker::FDelegateHandle GRenderBusyTicker;
+
+	FAutoConsoleCommandWithWorldArgsAndOutputDevice GDevRenderBusyCommand(
+		TEXT("TickProfiler.DevRenderBusy"),
+		TEXT("[dev] TickProfiler.DevRenderBusy <ms> - every frame, the render thread busy-waits this long (0 stops)."),
+		FConsoleCommandWithWorldArgsAndOutputDeviceDelegate::CreateLambda([](const TArray<FString>& Args, UWorld*, FOutputDevice& Ar)
+		{
+			GRenderBusyMs = Args.Num() >= 1 ? FMath::Clamp(FCString::Atod(*Args[0]), 0.0, 200.0) : 0.0;
+			if (GRenderBusyMs > 0.0 && !GRenderBusyTicker.IsValid())
+			{
+				GRenderBusyTicker = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda([](float)
+				{
+					const double Ms = GRenderBusyMs;
+					ENQUEUE_RENDER_COMMAND(TickProfilerDevRenderBusy)([Ms](FRHICommandListImmediate&)
+					{
+						BusyWaitMs(Ms);
+					});
+					return true;
+				}), 0.0f);
+			}
+			else if (GRenderBusyMs <= 0.0 && GRenderBusyTicker.IsValid())
+			{
+				FTSTicker::GetCoreTicker().RemoveTicker(GRenderBusyTicker);
+				GRenderBusyTicker.Reset();
+			}
+			const FString Text = FString::Printf(TEXT("dev: render thread busy %.1f ms per frame"), GRenderBusyMs);
+			FCollector::Get().Mark(Text, TEXT("dev"));
+			Ar.Log(Text);
+		}));
+
+	FAutoConsoleCommandWithWorldArgsAndOutputDevice GDevNestedFlushCommand(
+		TEXT("TickProfiler.DevNestedFlush"),
+		TEXT("[dev] TickProfiler.DevNestedFlush <ms> - once, inside the next world tick: queues a render command that busy-waits <ms>, then flushes rendering commands (a render flush nested in the world tick)."),
+		FConsoleCommandWithWorldArgsAndOutputDeviceDelegate::CreateLambda([](const TArray<FString>& Args, UWorld*, FOutputDevice& Ar)
+		{
+			const double Ms = Args.Num() >= 1 ? FMath::Clamp(FCString::Atod(*Args[0]), 1.0, 2000.0) : 50.0;
+			TSharedRef<FDelegateHandle> Handle = MakeShared<FDelegateHandle>();
+			*Handle = FWorldDelegates::OnWorldPreActorTick.AddLambda([Ms, Handle](UWorld* World, ELevelTick, float)
+			{
+				if (!World || !World->IsGameWorld())
+				{
+					return;
+				}
+				FWorldDelegates::OnWorldPreActorTick.Remove(*Handle);
+				FCollector::Get().Mark(FString::Printf(TEXT("dev: nested render flush, %.0f ms"), Ms), TEXT("dev"));
+				ENQUEUE_RENDER_COMMAND(TickProfilerDevNestedFlush)([Ms](FRHICommandListImmediate&)
+				{
+					BusyWaitMs(Ms);
+				});
+				FlushRenderingCommands();
+			});
+			Ar.Log(TEXT("Nested render flush queued for the next world tick."));
+		}));
+
+	FAutoConsoleCommandWithWorldArgsAndOutputDevice GDevLocalChatCommand(
+		TEXT("TickProfiler.DevLocalChat"),
+		TEXT("[dev] TickProfiler.DevLocalChat <chat line> - acts as if the local player typed this line into chat (the same delegate the chat box fires)."),
+		FConsoleCommandWithWorldArgsAndOutputDeviceDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World, FOutputDevice& Ar)
+		{
+			AFGPlayerController* Player = World ? Cast<AFGPlayerController>(World->GetFirstPlayerController()) : nullptr;
+			if (!Player || !Player->IsLocalController() || Args.Num() < 1)
+			{
+				Ar.Log(TEXT("Usage: TickProfiler.DevLocalChat <chat line> (needs a local player)"));
+				return;
+			}
+			const FString Line = FString::Join(Args, TEXT(" "));
+			bool bSend = true;
+			Player->ChatMessageEntered.Broadcast(Line, bSend);
+			Ar.Log(FString::Printf(TEXT("Entered '%s' (send to chat: %d)"), *Line, bSend ? 1 : 0));
 		}));
 
 	FAutoConsoleCommandWithWorldArgsAndOutputDevice GDevChatAsCommand(

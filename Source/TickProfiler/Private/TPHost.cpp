@@ -5,6 +5,7 @@
 #include "HAL/PlatformMemory.h"
 #include "HAL/PlatformMisc.h"
 #include "HAL/PlatformTime.h"
+#include "TPClient.h"
 
 #if PLATFORM_LINUX
 #include <sched.h>
@@ -217,7 +218,7 @@ namespace TickProfiler
 	{
 		// proc_cpu_pct: 100 = one full core. sys_* are shares of the whole machine as the OS reports it.
 		return TEXT("time_utc,uptime_s,proc_cpu_pct,sys_busy_pct,steal_pct,iowait_pct,cg_throttled_periods,cg_throttled_ms,")
-			TEXT("rss_mb,swap_mb,avail_phys_mb,cg_mem_mb,page_faults,load1");
+			TEXT("rss_mb,swap_mb,avail_phys_mb,cg_mem_mb,page_faults,load1,commit_mb,vram_used_mb,vram_budget_mb");
 	}
 
 	FString FHostSampler::Sample(const FString& TimeColumns)
@@ -228,7 +229,9 @@ namespace TickProfiler
 		double ProcCpuSeconds = 0.0;
 		uint64 SysTotal = 0, SysIdle = 0, SysSteal = 0, SysIoWait = 0;
 		uint64 ThrottledPeriods = 0, ThrottledUsec = 0, PageFaults = 0;
-		double SwapMb = -1.0, CgMemMb = -1.0, Load1 = -1.0;
+		// swap_mb: memory paged out (Linux VmSwap; Windows has no cheap per-process value, -1).
+		// commit_mb: memory the process has reserved backing for (Windows commit charge; -1 on Linux).
+		double SwapMb = -1.0, CommitMb = -1.0, CgMemMb = -1.0, Load1 = -1.0;
 
 		const FPlatformMemoryStats Mem = FPlatformMemory::GetStats();
 		const double RssMb = Mem.UsedPhysical / (1024.0 * 1024.0);
@@ -328,10 +331,14 @@ namespace TickProfiler
 			{
 				// On Windows this counts soft faults too; a sudden jump still points at memory pressure.
 				PageFaults = Counters.PageFaultCount;
-				SwapMb = Counters.PagefileUsage / (1024.0 * 1024.0);
+				// PagefileUsage is the private commit charge, not memory that was paged out (0.1.x wrote it as swap).
+				CommitMb = Counters.PagefileUsage / (1024.0 * 1024.0);
 			}
 		}
 #endif
+
+		double VramUsedMb, VramBudgetMb;
+		Client::QueryGpuMemory(VramUsedMb, VramBudgetMb);
 
 		FString Row;
 		if (bPrimed)
@@ -340,7 +347,7 @@ namespace TickProfiler
 			const double DTotal = static_cast<double>(SysTotal - LastSysTotal);
 			const auto Pct = [DTotal](const uint64 Delta) { return DTotal > 0 ? 100.0 * Delta / DTotal : 0.0; };
 			const double BusyPct = DTotal > 0 ? 100.0 - Pct(SysIdle - LastSysIdle) - Pct(SysIoWait - LastSysIoWait) : 0.0;
-			Row = FString::Printf(TEXT("%s,%.1f,%.1f,%.2f,%.2f,%llu,%.1f,%.0f,%.0f,%.0f,%.0f,%llu,%.2f"),
+			Row = FString::Printf(TEXT("%s,%.1f,%.1f,%.2f,%.2f,%llu,%.1f,%.0f,%.0f,%.0f,%.0f,%llu,%.2f,%.0f,%.0f,%.0f"),
 				*TimeColumns,
 				ProcPct,
 				BusyPct,
@@ -353,7 +360,10 @@ namespace TickProfiler
 				AvailMb,
 				CgMemMb,
 				PageFaults - LastPageFaults,
-				Load1);
+				Load1,
+				CommitMb,
+				VramUsedMb,
+				VramBudgetMb);
 		}
 
 		LastWallSeconds = Now;

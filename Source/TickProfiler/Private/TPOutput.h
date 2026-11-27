@@ -23,6 +23,8 @@ namespace TickProfiler
 		Net,
 		Snapshots,
 		Marks,
+		/** Frame-time histograms, one line per minute (for percentile "lows" over any span). */
+		Frametimes,
 		Count
 	};
 

@@ -6,6 +6,7 @@
 #include "Components/ActorComponent.h"
 #include "Engine/ActorChannel.h"
 #include "Engine/Engine.h"
+#include "Engine/GameEngine.h"
 #include "Engine/LatentActionManager.h"
 #include "Engine/NetDriver.h"
 #include "Engine/World.h"
@@ -14,7 +15,11 @@
 #include "GameFramework/Actor.h"
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
+#include "Framework/Application/SlateApplication.h"
 #include "Patching/NativeHookManager.h"
+#include "RenderingThread.h"
+#include "TPClient.h"
+#include "UObject/UObjectGlobals.h"
 #include "Tickable.h"
 #include "TimerManager.h"
 #include "TPCollector.h"
@@ -249,6 +254,8 @@ void FTickProfilerHooks::Install()
 		FCollector::Get().NoteHook(TEXT("ReplicateActor"), true);
 	}
 
+	InstallClientHooks();
+
 	// The net driver's functions are virtual and the concrete class (IpNetDriver, SteamSockets, ...) is only known once
 	// a world has one, so these hooks are installed from the first world tick that has a net driver. That runs on the
 	// game thread before the world's own net dispatch, so the functions are not executing while they are patched.
@@ -259,6 +266,92 @@ void FTickProfilerHooks::Install()
 	else
 	{
 		FCollector::Get().NoteHook(TEXT("Net"), false, TEXT("skipped by -TickProfilerSkipHooks"));
+	}
+}
+
+void FTickProfilerHooks::InstallClientHooks()
+{
+	// Frame stages outside the world tick that only a rendering game has. On a dedicated server these are not
+	// installed, so the server's cost and data stay as they were.
+	if (!Client::IsActive())
+	{
+		return;
+	}
+	if (ShouldInstall(TEXT("RenderWait")))
+	{
+		// UnrealEngine.h still declares a deprecated Sync(bool), so the overload is named explicitly.
+		SUBSCRIBE_METHOD_EXPLICIT(void(*)(FFrameEndSync::EFlushMode), FFrameEndSync::Sync, [](auto& Scope, FFrameEndSync::EFlushMode Mode)
+		{
+			if (IsInGameThread())
+			{
+				FPhaseScope Phase(EPhase::RenderWait);
+				Scope(Mode);
+			}
+		});
+		FCollector::Get().NoteHook(TEXT("RenderWait"), true);
+	}
+	if (ShouldInstall(TEXT("Slate")))
+	{
+		SUBSCRIBE_METHOD_EXPLICIT(void(FSlateApplication::*)(ESlateTickType), FSlateApplication::Tick, [](auto& Scope, FSlateApplication* Self, ESlateTickType TickType)
+		{
+			if (IsInGameThread())
+			{
+				FPhaseScope Phase(EPhase::Slate);
+				Scope(Self, TickType);
+			}
+		});
+		FCollector::Get().NoteHook(TEXT("Slate"), true);
+	}
+	if (ShouldInstall(TEXT("Viewport")))
+	{
+		SUBSCRIBE_METHOD_VIRTUAL(UGameEngine::RedrawViewports, GetMutableDefault<UGameEngine>(), [](auto& Scope, UGameEngine* Self, bool bShouldPresent)
+		{
+			FPhaseScope Phase(EPhase::ViewportDraw);
+			Scope(Self, bShouldPresent);
+		});
+		FCollector::Get().NoteHook(TEXT("Viewport"), true);
+	}
+	if (ShouldInstall(TEXT("BlockingLoad")))
+	{
+		// Both overloads; one may call the other, and the phase only times the outermost call on a thread.
+		SUBSCRIBE_METHOD_EXPLICIT(void(*)(int32), FlushAsyncLoading, [](auto& Scope, int32 RequestId)
+		{
+			if (IsInGameThread())
+			{
+				FPhaseScope Phase(EPhase::BlockingLoad);
+				Scope(RequestId);
+			}
+		});
+		SUBSCRIBE_METHOD_EXPLICIT(void(*)(TConstArrayView<int32>), FlushAsyncLoading, [](auto& Scope, TConstArrayView<int32> RequestIds)
+		{
+			if (IsInGameThread())
+			{
+				FPhaseScope Phase(EPhase::BlockingLoad);
+				Scope(RequestIds);
+			}
+		});
+		FCollector::Get().NoteHook(TEXT("BlockingLoad"), true);
+	}
+	if (ShouldInstall(TEXT("RenderFlush")))
+	{
+		// Engine delegates around FlushRenderingCommands (game thread only), not a patch.
+		static TOptional<FPhaseScope> FlushScope;
+		static int32 FlushDepth = 0;
+		FCoreRenderDelegates::OnFlushRenderingCommandsStart.AddLambda([]()
+		{
+			if (IsInGameThread() && FlushDepth++ == 0)
+			{
+				FlushScope.Emplace(EPhase::RenderFlush);
+			}
+		});
+		FCoreRenderDelegates::OnFlushRenderingCommandsEnd.AddLambda([]()
+		{
+			if (IsInGameThread() && FlushDepth > 0 && --FlushDepth == 0)
+			{
+				FlushScope.Reset();
+			}
+		});
+		FCollector::Get().NoteHook(TEXT("RenderFlush"), true, TEXT("engine delegates"));
 	}
 }
 

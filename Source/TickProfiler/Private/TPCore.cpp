@@ -14,6 +14,9 @@ namespace TickProfiler
 		std::atomic<uint64> GPhaseCycles[NumPhases];
 		std::atomic<uint32> GPhaseCalls[NumPhases];
 		thread_local uint8 GPhaseDepth[NumPhases] = {};
+		/** Open phase scopes on the game thread, of any phase. Only touched by the game thread. */
+		int32 GGameThreadScopeDepth = 0;
+		uint64 GGameThreadTimedCycles = 0;
 
 		FCriticalSection GSlotsLock;
 		TArray<FThreadSlot*> GSlots;
@@ -61,6 +64,11 @@ namespace TickProfiler
 		case EPhase::GarbageCollect: return TEXT("Garbage collection");
 		case EPhase::SaveWorld: return TEXT("Save game");
 		case EPhase::CoreTicker: return TEXT("Core ticker (HTTP, server API, online)");
+		case EPhase::RenderWait: return TEXT("Waiting for render thread / GPU");
+		case EPhase::Slate: return TEXT("UI (Slate)");
+		case EPhase::ViewportDraw: return TEXT("Viewport draw (scene setup)");
+		case EPhase::BlockingLoad: return TEXT("Blocking load");
+		case EPhase::RenderFlush: return TEXT("Render flush");
 		case EPhase::ProfilerSelf: return TEXT("TickProfiler itself");
 		default: return TEXT("?");
 		}
@@ -90,6 +98,11 @@ namespace TickProfiler
 		case EPhase::GarbageCollect: return TEXT("gc");
 		case EPhase::SaveWorld: return TEXT("save");
 		case EPhase::CoreTicker: return TEXT("core_ticker");
+		case EPhase::RenderWait: return TEXT("render_wait");
+		case EPhase::Slate: return TEXT("slate");
+		case EPhase::ViewportDraw: return TEXT("viewport");
+		case EPhase::BlockingLoad: return TEXT("blocking_load");
+		case EPhase::RenderFlush: return TEXT("render_flush");
 		case EPhase::ProfilerSelf: return TEXT("profiler");
 		default: return TEXT("unknown");
 		}
@@ -122,6 +135,13 @@ namespace TickProfiler
 		}
 	}
 
+	double DrainGameThreadTimedMs()
+	{
+		const uint64 Cycles = GGameThreadTimedCycles;
+		GGameThreadTimedCycles = 0;
+		return CyclesToMs(Cycles);
+	}
+
 	FPhaseScope::FPhaseScope(const EPhase InPhase)
 		: Phase(InPhase)
 	{
@@ -130,6 +150,9 @@ namespace TickProfiler
 			return;
 		}
 		bCounted = true;
+		bGameThread = IsInGameThread();
+		// The outermost scope on the game thread is also the outermost call of its own phase there.
+		bOutermostOnGameThread = bGameThread && GGameThreadScopeDepth++ == 0;
 		if (GPhaseDepth[static_cast<int32>(Phase)]++ == 0)
 		{
 			bActive = true;
@@ -141,12 +164,21 @@ namespace TickProfiler
 	{
 		if (bActive)
 		{
-			AddPhaseTime(Phase, FPlatformTime::Cycles64() - Start);
+			const uint64 Cycles = FPlatformTime::Cycles64() - Start;
+			AddPhaseTime(Phase, Cycles);
+			if (bOutermostOnGameThread)
+			{
+				GGameThreadTimedCycles += Cycles;
+			}
 		}
-		// Only undo our own increment, so a level change in the middle of a call cannot unbalance the depth.
+		// Only undo our own increments, so a level change in the middle of a call cannot unbalance the depths.
 		if (bCounted)
 		{
 			--GPhaseDepth[static_cast<int32>(Phase)];
+			if (bGameThread)
+			{
+				--GGameThreadScopeDepth;
+			}
 		}
 	}
 

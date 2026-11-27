@@ -1,5 +1,6 @@
 #include "TickProfilerModule.h"
 
+#include "TPClient.h"
 #include "TPCollector.h"
 #include "TPHooks.h"
 
@@ -9,6 +10,7 @@ void FTickProfilerModule::StartupModule()
 	// The editor (used only to build the mod's assets) is not profiled; hooks there would only add risk.
 	TickProfiler::FCollector::Get().Startup();
 	FTickProfilerHooks::Install();
+	TickProfiler::Client::Startup();
 #endif
 }
 

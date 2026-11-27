@@ -40,6 +40,7 @@ namespace TickProfiler
 		MaxHitchLinesPerMinute,
 		DiskCapMB,
 		WriteFiles,
+		ShaderHitchLog,
 		Count
 	};
 	constexpr int32 NumSettings = static_cast<int32>(ESetting::Count);

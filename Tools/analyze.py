@@ -5,6 +5,9 @@ Usage:
   python analyze.py <session folder>            e.g. .../Saved/Logs/TickProfiler/2026-11-18_12-00-00_server
   python analyze.py <TickProfiler folder>       picks the newest session in it
   python analyze.py <folder> --out report.md    also writes the report to a file
+  python analyze.py <server folder> --pair <game folder>
+                                                lines a server capture and a player's capture up by time:
+                                                was a player's hitch the server's fault or their own PC's?
 
 Only the Python standard library is used. The report is a starting point for diagnosis, not a verdict:
 it points at where the frame time goes and flags host-side starvation, so a fix can be chosen on evidence.
@@ -12,10 +15,18 @@ it points at where the frame time goes and flags host-side starvation, so a fix 
 import csv
 import glob
 import json
+import math
 import os
+import re
 import statistics
 import sys
 from collections import Counter, defaultdict
+
+# Phase-like columns in frames.csv that are not phases.
+NOT_PHASES = {"period", "work", "idle", "gt", "rt", "rhi", "gpu"}
+# Frame stages a rendering game has outside the world tick (0.2.0+).
+GAME_STAGES = ("render_wait", "slate", "viewport", "blocking_load", "render_flush")
+COMMON_REFRESH_HZ = (60, 75, 90, 100, 120, 144, 165, 170, 180, 200, 240, 360)
 
 
 def parts(folder, base, ext):
@@ -64,40 +75,189 @@ def find_session(path):
     return sessions[-1]
 
 
-def main():
-    args = sys.argv[1:]
-    if not args or args[0] in ("-h", "--help"):
-        print(__doc__)
-        return
-    out_path = None
-    if "--out" in args:
-        index = args.index("--out")
-        out_path = args[index + 1]
-        del args[index:index + 2]
-    folder = find_session(args[0])
-    lines = []
-    say = lines.append
-
+def load_session(folder):
     session = {}
     session_path = os.path.join(folder, "session.json")
     if os.path.exists(session_path):
         with open(session_path, encoding="utf-8") as handle:
             session = json.load(handle)
-    frames = read_csv(folder, "frames")
-    classes = read_csv(folder, "classes")
-    hitches = read_jsonl(folder, "hitches")
-    host = read_csv(folder, "host")
-    net = read_csv(folder, "net")
-    snapshots = read_jsonl(folder, "snapshots")
-    marks = read_csv(folder, "marks")
+    return {
+        "folder": folder,
+        "session": session,
+        "frames": read_csv(folder, "frames"),
+        "classes": read_csv(folder, "classes"),
+        "hitches": read_jsonl(folder, "hitches"),
+        "host": read_csv(folder, "host"),
+        "net": read_csv(folder, "net"),
+        "snapshots": read_jsonl(folder, "snapshots"),
+        "marks": read_csv(folder, "marks"),
+        "frametimes": read_jsonl(folder, "frametimes"),
+    }
+
+
+def target_rate(session):
+    """The capture's own target: a server's tick rate cap or a game's frame cap (0 = none)."""
+    if "target_hz" in session:  # 0.2.0+
+        return session.get("target_hz") or 0
+    # 0.1.x wrote only the net driver's setting, which on a game (client) is the server's tick rate, not its target.
+    return (session.get("net_server_max_tick_rate") or 0) if session.get("role") == "server" else 0
+
+
+def phase_columns(frames):
+    return [c[:-7] for c in frames[0].keys() if c.endswith("_avg_ms") and c[:-7] not in NOT_PHASES]
+
+
+def has_render_times(frames):
+    return bool(frames) and "gpu_avg_ms" in frames[0] and any(num(r, "gt_avg_ms") > 0 for r in frames)
+
+
+# ---------------------------------------------------------------- frame-time lows
+
+def merge_bins(frametimes):
+    total = Counter()
+    ratio = 1.02
+    for item in frametimes:
+        ratio = item.get("bin_ratio", ratio)
+        for key, count in item.get("bins", {}).items():
+            total[int(key)] += count
+    return total, ratio
+
+
+def bin_percentile(bins, ratio, fraction):
+    """Frame time (ms) at the given fraction of frames, slowest last; within one bin width."""
+    count = sum(bins.values())
+    if not count:
+        return 0.0
+    rank = fraction * count
+    seen = 0
+    for index in sorted(bins):
+        seen += bins[index]
+        if seen >= rank:
+            return math.sqrt(ratio ** index * ratio ** (index + 1))  # geometric middle of the bin
+    return ratio ** (max(bins) + 1)
+
+
+def time_share_slower(bins, ratio, ms):
+    """Share of play time spent in frames slower than ms."""
+    total = slow = 0.0
+    for index, count in bins.items():
+        mid = math.sqrt(ratio ** index * ratio ** (index + 1))
+        total += mid * count
+        if ratio ** index >= ms:
+            slow += mid * count
+    return pct(slow, total)
+
+
+# ---------------------------------------------------------------- render verdict (rendering game)
+
+def vsync_timeline(session, marks):
+    """[(uptime_s, vsync_on)] from session.json and the 'render settings' marks."""
+    render = session.get("render", {})
+    timeline = [(0.0, str(render.get("r.VSync", "0")).strip() not in ("0", ""))]
+    for row in marks:
+        match = re.search(r"r\.VSync (\S+) -> (\S+)", row.get("text", ""))
+        if match:
+            timeline.append((num(row, "uptime_s"), match.group(2) != "0"))
+    return timeline
+
+
+def at_time(timeline, uptime):
+    value = timeline[0][1]
+    for when, state in timeline:
+        if uptime >= when:
+            value = state
+    return value
+
+
+def near_refresh(period_ms):
+    return any(abs(period_ms - 1000.0 / hz) <= 0.03 * (1000.0 / hz) for hz in COMMON_REFRESH_HZ)
+
+
+def verdict(row, vsync_on):
+    """What limited this second's frame rate. Rules from the 2026-11-26 probe: when the game thread is the limit it
+    barely waits for the render side; when the render side is the limit the wait is large, and only a stage close to
+    the whole frame time is named as the cause."""
+    period = num(row, "period_avg_ms")
+    if period <= 0:
+        return "?"
+    idle = num(row, "idle_avg_ms")
+    wait = num(row, "render_wait_avg_ms")
+    gpu, rt, rhi = num(row, "gpu_avg_ms"), num(row, "rt_avg_ms"), num(row, "rhi_avg_ms")
+    if idle >= 0.10 * period:
+        return "frame cap"
+    if wait < 0.10 * period:
+        return "game thread (CPU)"
+    if wait >= 0.15 * period:
+        if vsync_on and near_refresh(period) and gpu < 0.85 * period:
+            return "vsync"
+        if gpu >= 0.85 * period:
+            return "GPU"
+        if rt >= 0.85 * period:
+            return "render thread (CPU)"
+        if rhi >= 0.85 * period:
+            return "RHI thread (CPU)"
+        return "render pipeline (no single stage)"
+    return "mixed"
+
+
+# ---------------------------------------------------------------- hitch causes
+
+def hitch_cause(hitch, after_load):
+    """The most likely cause of one hitch. Cause tags beat phases: a shader compile or a blocking load stalls the game
+    thread inside whatever phase happens to run (seen: a 493 ms shader hitch inside TG_EndPhysics)."""
+    work = hitch.get("work_ms", 0) or 1.0
+    phases = dict(hitch.get("phases", {}))
+    if hitch.get("shader_hitches"):
+        return "shader compile"
+    if phases.get("blocking_load", 0) >= 0.25 * work:
+        return "blocking load" + (" (after a map load)" if after_load else "")
+    if phases.get("render_flush", 0) >= 0.25 * work:
+        return "render flush"
+    if hitch.get("gc_ms", 0) >= 0.25 * work:
+        return "garbage collection"
+    if phases.get("save", 0) >= 0.25 * work:
+        return "save"
+    if phases.get("render_wait", 0) >= 0.5 * work:
+        return "waiting for the render side"
+    items = {k: v for k, v in phases.items() if k != "world"}
+    if hitch.get("untimed_ms"):
+        items["untimed"] = hitch["untimed_ms"]
+    if not items:
+        return "?"
+    biggest = max(items, key=items.get)
+    return f"phase {biggest}" + (" (after a map load)" if after_load else "")
+
+
+def load_ends(marks):
+    return [num(r, "uptime_s") for r in marks if r.get("text", "").startswith("map load ")]
+
+
+# ---------------------------------------------------------------- report
+
+def report(data, say):
+    session, frames, classes, hitches = data["session"], data["frames"], data["classes"], data["hitches"]
+    host, net, snapshots, marks, frametimes = data["host"], data["net"], data["snapshots"], data["marks"], data["frametimes"]
+    folder = data["folder"]
+    game = session.get("role") == "game"
+    rate_word, unit = ("Frame rate", "fps") if game else ("Tick rate", "Hz")
 
     say(f"# Tick Profiler report: {os.path.basename(os.path.normpath(folder))}")
     say("")
     host_info = session.get("host", {})
-    target = session.get("net_server_max_tick_rate") or 0
+    target = target_rate(session)
     say("## Session")
     say(f"- Role: {session.get('role', '?')}, platform {session.get('platform', '?')}, map {session.get('map', '?')}, mod {session.get('mod_version', '?')}")
-    say(f"- Target tick rate (NetServerMaxTickRate): {target or 'n/a (not a dedicated server)'}; MaxClientRate {session.get('max_client_rate', '?')}, MaxInternetClientRate {session.get('max_internet_client_rate', '?')}")
+    if game:
+        render = session.get("render", {})
+        say(f"- Frame cap: {f'{target:g} fps' if target else 'none'} (t.MaxFPS); VSync {render.get('r.VSync', '?')}")
+        if render:
+            say(f"- Renderer: {render.get('rhi', '?')} on {render.get('adapter', '?')} (driver {render.get('driver', '?')}), {render.get('resolution', '?')}, "
+                f"screen percentage {render.get('r.ScreenPercentage', '?')}, DLSS {render.get('r.NGX.DLSS.Enable', 'n/a')}, FSR {render.get('r.FidelityFX.FSR.Enabled', 'n/a')}, "
+                f"XeSS {render.get('r.XeSS.Enabled', 'n/a')}, frame generation {render.get('r.Streamline.DLSSG.Enable', 'n/a')}")
+        if session.get("net_server_max_tick_rate"):
+            say(f"- Connected to a server whose tick rate setting is {session.get('net_server_max_tick_rate')} Hz (the server's, not this game's target).")
+    else:
+        say(f"- Target tick rate (NetServerMaxTickRate): {target or 'n/a'}; MaxClientRate {session.get('max_client_rate', '?')}, MaxInternetClientRate {session.get('max_internet_client_rate', '?')}")
     say(f"- CPU: {host_info.get('cpu_brand', '?')}; cores physical/logical {host_info.get('cores_physical', '?')}/{host_info.get('cores_logical', '?')}, "
         f"allowed by affinity {host_info.get('cpus_allowed_by_affinity', '?')}, cgroup CPU quota {host_info.get('cgroup_cpu_quota_cores', 'n/a')} cores, "
         f"task-graph workers {host_info.get('taskgraph_worker_threads', '?')}")
@@ -118,19 +278,55 @@ def main():
         seconds = len(frames)
         hz = [num(r, "tick_hz") for r in frames]
         work = [num(r, "work_avg_ms") for r in frames]
-        say("## Tick rate")
-        say(f"- {seconds} seconds recorded. Average {statistics.mean(hz):.1f} Hz, median {statistics.median(hz):.1f} Hz, worst second {min(hz):.1f} Hz.")
+        say(f"## {rate_word}")
+        say(f"- {seconds} seconds recorded (map loads left out). Average {statistics.mean(hz):.1f} {unit}, median {statistics.median(hz):.1f}, worst second {min(hz):.1f}.")
+        bins, ratio = merge_bins(frametimes)
+        if bins:
+            p99, p999 = bin_percentile(bins, ratio, 0.99), bin_percentile(bins, ratio, 0.999)
+            say(f"- Lows over {sum(bins.values())} frames: 1% low {1000.0 / p99:.1f} {unit} (99th percentile frame {p99:.1f} ms), "
+                f"0.1% low {1000.0 / p999:.1f} {unit} (99.9th percentile {p999:.1f} ms).")
+            say(f"- Time spent in frames slower than 33 ms: {time_share_slower(bins, ratio, 33.3):.1f}%; slower than 50 ms: {time_share_slower(bins, ratio, 50.0):.1f}%; "
+                f"slower than 100 ms: {time_share_slower(bins, ratio, 100.0):.1f}%.")
         if target:
             for share in (0.9, 0.5, 0.25):
                 below = sum(1 for h in hz if h < target * share)
-                say(f"- Below {share:.0%} of target ({target * share:.1f} Hz): {pct(below, seconds):.1f}% of seconds")
-        say(f"- Frame work (excluding the tick-rate sleep): average {statistics.mean(work):.1f} ms; per-second p95 {statistics.quantiles(work, n=20)[-1] if len(work) >= 20 else max(work):.1f} ms; worst frame {max(num(r, 'work_max_ms') for r in frames):.1f} ms")
+                say(f"- Below {share:.0%} of target ({target * share:.1f} {unit}): {pct(below, seconds):.1f}% of seconds")
+        say(f"- Frame work (excluding the frame-cap sleep): average {statistics.mean(work):.1f} ms; per-second p95 {statistics.quantiles(work, n=20)[-1] if len(work) >= 20 else max(work):.1f} ms; worst frame {max(num(r, 'work_max_ms') for r in frames):.1f} ms")
         idle = statistics.mean(num(r, "idle_avg_ms") for r in frames)
-        say(f"- Idle (sleeping to hold the tick rate): {idle:.1f} ms/frame. Near zero means the server never catches up; the work itself is the limit.")
+        if game:
+            say(f"- Idle (sleeping for the frame cap): {idle:.1f} ms/frame.")
+        else:
+            say(f"- Idle (sleeping to hold the tick rate): {idle:.1f} ms/frame. Near zero means the server never catches up; the work itself is the limit.")
         say("")
 
+        if has_render_times(frames):
+            vsync = vsync_timeline(session, marks)
+            verdicts = Counter()
+            by_verdict = defaultdict(list)
+            for row in frames:
+                v = verdict(row, at_time(vsync, num(row, "uptime_s")))
+                verdicts[v] += 1
+                by_verdict[v].append(row)
+            say("## What limits the frame rate (per second)")
+            say("| limited by | share of seconds | fps | frame ms | game thread | render thread | RHI thread | GPU | waiting for render side |")
+            say("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+            for v, count in verdicts.most_common():
+                rows = by_verdict[v]
+                mean = lambda key: statistics.mean(num(r, key) for r in rows)
+                say(f"| {v} | {pct(count, seconds):.0f}% | {mean('tick_hz'):.0f} | {mean('period_avg_ms'):.2f} | {mean('gt_avg_ms'):.2f} | {mean('rt_avg_ms'):.2f} | "
+                    f"{mean('rhi_avg_ms'):.2f} | {mean('gpu_avg_ms'):.2f} | {mean('render_wait_avg_ms'):.2f} |")
+            say("")
+            say("How to read this: the game thread waits for the render side at the end of every frame. When that wait is near zero, "
+                "the game thread (game logic, Slate, scene setup) is the limit, and the phase and class tables below say where its time goes. "
+                "When the wait is large, the render side is the limit, and a stage is named only if it alone takes 85% or more of the frame. "
+                "\"render pipeline (no single stage)\" means every stage is shorter than the frame: the threads do not overlap fully. "
+                "Lower settings or resolution usually still help, but no single stage is to blame. "
+                "With a frame cap the GPU can clock down, so its time then reads high without being the limit. Thread and GPU times are the engine's own; "
+                "the render side's trail the game thread by 1-2 frames.")
+            say("")
+
         say("## Where the frame time goes (average ms per frame over the session)")
-        phase_cols = [c[:-7] for c in frames[0].keys() if c.endswith("_avg_ms") and c not in ("period_avg_ms", "work_avg_ms", "idle_avg_ms")]
+        phase_cols = phase_columns(frames)
         totals = {c: statistics.mean(num(r, c + "_avg_ms") for r in frames) for c in phase_cols}
         worst = {c: max(num(r, c + "_max_ms") for r in frames) for c in phase_cols}
         avg_work = statistics.mean(work) or 1.0
@@ -142,17 +338,25 @@ def main():
         say("")
         say("Nesting: `world` contains the tick groups (`tg_*`), timers, tickables, latent actions, streaming, net send/receive and GC. "
             "`factory` and the actor/component ticks run inside a tick group. `net_replicate` runs inside `net_send`. Shares therefore overlap; compare siblings. "
-            "`core_ticker` (HTTP, the server API, online services) and `untimed` (engine-loop work no hook sees, including map loads) are outside `world`; "
-            "`world` + `core_ticker` + `untimed` = all frame work.")
+            "Outside `world`: `core_ticker` (HTTP, the server API, online services) and, in a game, `render_wait`, `slate` and `viewport`. "
+            "`blocking_load` and `render_flush` can run inside or outside another phase. "
+            "`untimed` is game-thread work outside every timed phase, so the outermost phases plus `untimed` add up to all frame work.")
         actor = statistics.mean(num(r, "actor_gt_ms") for r in frames)
         actor_w = statistics.mean(num(r, "actor_worker_ms") for r in frames)
         comp = statistics.mean(num(r, "comp_gt_ms") for r in frames)
         comp_w = statistics.mean(num(r, "comp_worker_ms") for r in frames)
         say(f"- Actor ticks: {actor:.2f} ms/frame on the game thread, {actor_w:.2f} on workers; component ticks {comp:.2f} / {comp_w:.2f}.")
-        say(f"- Replication: {statistics.mean(num(r, 'repl_ms') for r in frames):.2f} ms/frame, {statistics.mean(num(r, 'repl_actors') for r in frames):.0f} actor updates/s, "
-            f"{statistics.mean(num(r, 'repl_kbits') for r in frames):.0f} kbit/s.")
+        if not game:
+            say(f"- Replication: {statistics.mean(num(r, 'repl_ms') for r in frames):.2f} ms/frame, {statistics.mean(num(r, 'repl_actors') for r in frames):.0f} actor updates/s, "
+                f"{statistics.mean(num(r, 'repl_kbits') for r in frames):.0f} kbit/s.")
         gcs = sum(num(r, "gc_count") for r in frames)
         say(f"- Garbage collections: {gcs:.0f}; players (max) {max(num(r, 'players') for r in frames):.0f}.")
+        if "shader_hitches" in frames[0]:
+            shader = sum(num(r, "shader_hitches") for r in frames)
+            shader_frames = sum(num(r, "shader_hitch_frames") for r in frames)
+            if shader:
+                say(f"- Shader compile hitches: {shader:.0f} in {shader_frames:.0f} frames (longest {max(num(r, 'shader_hitch_max_ms') for r in frames):.0f} ms). "
+                    "Several compiles in one frame overlap, so count frames, not milliseconds. They are worst on first visits to new areas and after driver or game updates.")
         say("")
 
         say("## Worst minutes")
@@ -162,7 +366,7 @@ def main():
         ranked = sorted(minutes.items(), key=lambda kv: statistics.mean(num(r, "tick_hz") for r in kv[1]))[:5]
         for minute, rows in ranked:
             biggest = max(phase_cols, key=lambda c: statistics.mean(num(r, c + "_avg_ms") for r in rows) if c != "world" else -1)
-            say(f"- minute {minute} ({rows[0].get('time_utc', '?')[:19]}Z): {statistics.mean(num(r, 'tick_hz') for r in rows):.1f} Hz, "
+            say(f"- minute {minute} ({rows[0].get('time_utc', '?')[:19]}Z): {statistics.mean(num(r, 'tick_hz') for r in rows):.1f} {unit}, "
                 f"work {statistics.mean(num(r, 'work_avg_ms') for r in rows):.1f} ms, biggest phase {biggest}, players {max(num(r, 'players') for r in rows):.0f}")
         say("")
 
@@ -200,9 +404,14 @@ def main():
 
     if hitches:
         say(f"## Hitches ({len(hitches)})")
+        loads = load_ends(marks)
+        causes = Counter()
         dominant = Counter()
         top_classes = Counter()
         for hitch in hitches:
+            uptime = hitch.get("uptime_s", 0)
+            after_load = any(0 <= uptime - end <= 10.0 for end in loads)
+            causes[hitch_cause(hitch, after_load)] += 1
             phases = {k: v for k, v in hitch.get("phases", {}).items() if k != "world"}
             if hitch.get("untimed_ms"):
                 phases["untimed"] = hitch["untimed_ms"]
@@ -210,6 +419,7 @@ def main():
                 dominant[max(phases, key=phases.get)] += 1
             for entry in hitch.get("top", [])[:3]:
                 top_classes[f"{entry['class']} ({entry['kind']})"] += 1
+        say("- Most likely cause: " + ", ".join(f"{k} x{v}" for k, v in causes.most_common(10)))
         say("- Largest phase in each hitch: " + ", ".join(f"{k} x{v}" for k, v in dominant.most_common(8)))
         say("- Classes most often among a hitch's top 3: " + ", ".join(f"{k} x{v}" for k, v in top_classes.most_common(8)))
         say(f"- Hitches with a garbage collection: {sum(1 for h in hitches if h.get('gc_count'))}; with a save: {sum(1 for h in hitches if h.get('phases', {}).get('save'))}")
@@ -219,7 +429,8 @@ def main():
             if hitch.get("untimed_ms"):
                 items["untimed"] = hitch["untimed_ms"]
             phases = sorted(((k, v) for k, v in items.items() if k != "world"), key=lambda kv: -kv[1])[:4]
-            say(f"  - {hitch.get('time_utc', '?')[:19]}Z {hitch.get('work_ms', 0):.0f} ms: " + ", ".join(f"{k} {v:.0f}" for k, v in phases))
+            shader = f" [shader x{hitch['shader_hitches']}]" if hitch.get("shader_hitches") else ""
+            say(f"  - {hitch.get('time_utc', '?')[:19]}Z {hitch.get('work_ms', 0):.0f} ms{shader}: " + ", ".join(f"{k} {v:.0f}" for k, v in phases))
         say("")
 
     if host:
@@ -227,12 +438,27 @@ def main():
         cpu = [num(r, "proc_cpu_pct") for r in host]
         steal = [num(r, "steal_pct") for r in host]
         throttled = [num(r, "cg_throttled_ms") for r in host]
+        avail = [num(r, "avail_phys_mb") for r in host]
         say(f"- Process CPU: average {statistics.mean(cpu):.0f}% of one core, max {max(cpu):.0f}%")
         say(f"- System busy {statistics.mean(num(r, 'sys_busy_pct') for r in host):.0f}%, steal {statistics.mean(steal):.1f}% avg / {max(steal):.1f}% max, "
             f"iowait {statistics.mean(num(r, 'iowait_pct') for r in host):.1f}%")
         say(f"- cgroup throttling: {sum(1 for t in throttled if t > 0)} of {len(host)} seconds throttled, {sum(throttled) / 1000:.1f} s in total")
+        windows_old = session.get("platform") == "Windows" and "commit_mb" not in host[0]
         swap = max(num(r, "swap_mb") for r in host)
-        say(f"- Memory: RSS max {max(num(r, 'rss_mb') for r in host):.0f} MB, swap max {swap:.0f} MB, available min {min(num(r, 'avail_phys_mb') for r in host):.0f} MB")
+        memory = f"- Memory: RSS max {max(num(r, 'rss_mb') for r in host):.0f} MB, available min {min(avail):.0f} MB"
+        if "commit_mb" in host[0] and max(num(r, "commit_mb") for r in host) > 0:
+            memory += f", commit max {max(num(r, 'commit_mb') for r in host):.0f} MB"
+        if swap >= 0 and not windows_old:
+            memory += f", swap max {swap:.0f} MB"
+        say(memory)
+        if windows_old:
+            say("- (0.1.x on Windows wrote the commit charge into swap_mb; it is not paging and is ignored here.)")
+        vram = [r for r in host if num(r, "vram_budget_mb", -1) > 0]
+        over_budget = 0
+        if vram:
+            over_budget = sum(1 for r in vram if num(r, "vram_used_mb") > 0.95 * num(r, "vram_budget_mb"))
+            say(f"- GPU memory: used max {max(num(r, 'vram_used_mb') for r in vram):.0f} MB of a {statistics.mean(num(r, 'vram_budget_mb') for r in vram):.0f} MB budget; "
+                f"above 95% of the budget in {over_budget} of {len(vram)} seconds")
         flags = []
         if statistics.mean(steal) > 5:
             flags.append("high CPU steal: the host machine is oversold; other tenants take CPU time from this server")
@@ -240,8 +466,13 @@ def main():
             flags.append("frequent cgroup throttling: the container's CPU quota is used up; the plan's CPU limit is the bottleneck")
         if quota and statistics.mean(cpu) > 90 * quota:
             flags.append(f"process CPU sits near the {quota:g}-core quota")
-        if swap > 100:
+        if swap > 100 and not windows_old:
             flags.append("the process is swapping: memory is too small")
+        low_memory = sum(1 for a in avail if 0 <= a < 1024)
+        if low_memory >= 30:
+            flags.append(f"less than 1 GB of RAM available in {low_memory} seconds: the machine is short of memory (Windows pages, Linux swaps or kills)")
+        if vram and over_budget >= 10:
+            flags.append("GPU memory at its budget: textures are dropped and streamed back, which stutters; lower texture quality or resolution")
         say("- **Flags:** " + ("; ".join(flags) if flags else "none (the host does not look starved; the work itself is the cost)"))
         say("")
 
@@ -254,7 +485,7 @@ def main():
             say(f"- {player}: ping {statistics.mean(num(r, 'ping_ms') for r in rows):.0f} ms avg, out {statistics.mean(num(r, 'out_kbytes_s') for r in rows):.1f} KB/s "
                 f"(cap {statistics.mean(num(r, 'net_speed_kbytes_s') for r in rows):.0f}), saturated {pct(sum(num(r, 'saturated') for r in rows), len(rows)):.0f}% of seconds, "
                 f"lost out {sum(num(r, 'out_lost') for r in rows):.0f}")
-        say("Saturation means the server had more to send than the connection's rate cap allowed: that is lag without a low tick rate.")
+        say("Saturation means more was queued to send than the connection's rate cap allowed: that is lag without a low tick rate.")
         say("")
 
     if snapshots:
@@ -271,11 +502,112 @@ def main():
             say(f"- {row.get('time_utc', '?')[:19]}Z [{row.get('source')}] {row.get('text')}")
         say("")
 
-    report = "\n".join(lines)
-    print(report)
+
+def second_key(time_utc):
+    return (time_utc or "")[:19]  # "YYYY-MM-DDTHH:MM:SS"
+
+
+def pair_report(server, game, say):
+    """A server capture and a player's capture, second by second (both machines' clocks must be in sync)."""
+    say("# Paired report: server and player")
+    say("")
+    s_frames = {second_key(r.get("time_utc")): r for r in server["frames"]}
+    g_frames = {second_key(r.get("time_utc")): r for r in game["frames"]}
+    common = sorted(set(s_frames) & set(g_frames))
+    say(f"- Server: {os.path.basename(os.path.normpath(server['folder']))}; player: {os.path.basename(os.path.normpath(game['folder']))}; "
+        f"{len(common)} seconds overlap.")
+    if not common:
+        say("- The captures do not overlap in time (or a clock is far off).")
+        return
+    target = target_rate(server["session"]) or 30
+    server_hz = [num(s_frames[k], "tick_hz") for k in common]
+    typical = statistics.median(server_hz)
+    below_target = sum(1 for h in server_hz if h < 0.75 * target)
+    say(f"- The server's typical tick rate over the overlap: {typical:.1f} Hz (target {target:g}); below 75% of the target in {pct(below_target, len(common)):.0f}% of seconds. "
+        "A server that is slow all the time is felt by every player as rubber-banding and delayed actions, whatever their own frame rate.")
+    say(f"- Below, the server counts as slow in a second when it had a hitch or ran below 80% of its own typical rate ({0.8 * typical:.1f} Hz), "
+        "so the comparison still means something on a server that is always behind.")
+    say("- Times are matched to the second, so both machines' clocks must be in sync (Windows and most Linux hosts sync them automatically); "
+        "a match within one second either way is counted.")
+    say("")
+
+    def server_slow(key):
+        row = s_frames.get(key)
+        return bool(row) and (num(row, "tick_hz") < 0.8 * typical or num(row, "hitches") > 0)
+
+    def neighbours(key):
+        # The second itself and one either side, on the server's clock.
+        from datetime import datetime, timedelta
+        try:
+            when = datetime.strptime(key, "%Y-%m-%dT%H:%M:%S")
+        except ValueError:
+            return [key]
+        return [(when + timedelta(seconds=d)).strftime("%Y-%m-%dT%H:%M:%S") for d in (-1, 0, 1)]
+
+    g_hitch_seconds = [k for k in common if num(g_frames[k], "hitches") > 0]
+    with_server = [k for k in g_hitch_seconds if any(server_slow(n) for n in neighbours(k))]
+    baseline = [k for k in common if any(server_slow(n) for n in neighbours(k))]
+    say("## The player's hitches")
+    say(f"- Seconds with a hitch on the player's side: {len(g_hitch_seconds)}; of these, the server was slow at the same time in {len(with_server)} "
+        f"({pct(len(with_server), len(g_hitch_seconds)):.0f}%). By chance alone (the server's slow seconds, one second either way) that would be about "
+        f"{pct(len(baseline), len(common)):.0f}%; a share well above that ties the player's hitches to the server.")
+    say("- A hitch while the server is fine is the player's own PC (see the player's report for the cause); "
+        "rubber-banding or delayed actions while the player's frame rate is fine point at the server or the network.")
+    say("")
+    slow_seconds = [k for k in common if server_slow(k)]
+    say("## The server's slow seconds")
+    if slow_seconds:
+        fps = [num(g_frames[k], "tick_hz") for k in slow_seconds]
+        say(f"- {len(slow_seconds)} slow server seconds; the player's frame rate in them: average {statistics.mean(fps):.0f} fps, lowest {min(fps):.0f}.")
+        other = [num(g_frames[k], "tick_hz") for k in common if k not in set(slow_seconds)]
+        if other:
+            say(f"- In the other seconds the player averaged {statistics.mean(other):.0f} fps. "
+                "A client's frame rate usually does not depend on the server's tick rate; a clear drop here points at a shared cause (for example both on one machine).")
+    else:
+        say("- None.")
+    say("")
+    worst = sorted(g_hitch_seconds, key=lambda k: -num(g_frames[k], "work_max_ms"))[:10]
+    if worst:
+        say("## Worst player hitch seconds")
+        say("| second (UTC) | player worst frame ms | player fps | server Hz | server hitch |")
+        say("|---|---:|---:|---:|---|")
+        for key in worst:
+            s_row = s_frames.get(key, {})
+            say(f"| {key} | {num(g_frames[key], 'work_max_ms'):.0f} | {num(g_frames[key], 'tick_hz'):.0f} | {num(s_row, 'tick_hz'):.1f} | "
+                f"{'yes' if num(s_row, 'hitches') > 0 else 'no'} |")
+        say("")
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help"):
+        print(__doc__)
+        return
+    out_path = None
+    if "--out" in args:
+        index = args.index("--out")
+        out_path = args[index + 1]
+        del args[index:index + 2]
+    pair_path = None
+    if "--pair" in args:
+        index = args.index("--pair")
+        pair_path = args[index + 1]
+        del args[index:index + 2]
+    lines = []
+    say = lines.append
+    data = load_session(find_session(args[0]))
+    if pair_path:
+        other = load_session(find_session(pair_path))
+        server, game = (data, other) if data["session"].get("role") == "server" else (other, data)
+        pair_report(server, game, say)
+    else:
+        report(data, say)
+
+    text = "\n".join(lines)
+    print(text)
     if out_path:
         with open(out_path, "w", encoding="utf-8") as handle:
-            handle.write(report + "\n")
+            handle.write(text + "\n")
 
 
 if __name__ == "__main__":

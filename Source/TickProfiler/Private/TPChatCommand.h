@@ -8,7 +8,7 @@
 /**
  * /perf chat command. Runs on the server (SML executes chat commands there). On a dedicated server only
  * administrators may use it; in single player or on a listen server only the host. Not replicated, so players
- * without the mod never see an unknown actor.
+ * without the mod never see an unknown actor. "/perf client ..." is for the player's own copy and is ignored here.
  */
 UCLASS(NotBlueprintable)
 class ATickProfilerPerfCommand : public AChatCommandInstance

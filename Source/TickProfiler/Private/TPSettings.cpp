@@ -26,6 +26,8 @@ namespace TickProfiler
 				TEXT("total size of Logs/TickProfiler; the oldest data is deleted first")},
 			{TEXT("WriteFiles"), TEXT("TickProfilerNoFiles"), ESettingKind::Bool, 0, 1, true,
 				TEXT("write the data files under Logs/TickProfiler (the log summaries are written either way)")},
+			{TEXT("ShaderHitchLog"), TEXT("TickProfilerNoShaderLog"), ESettingKind::Bool, 0, 1, false,
+				TEXT("in a game (not a dedicated server): count shader compile hitches by raising the engine's LogPSOHitching log to Verbose (one line per hitch in FactoryGame.log)")},
 		};
 	}
 
@@ -60,6 +62,7 @@ namespace TickProfiler
 		case ESetting::MaxHitchLinesPerMinute: return Settings.MaxHitchLogLinesPerMinute;
 		case ESetting::DiskCapMB: return static_cast<double>(Settings.DiskCapMB);
 		case ESetting::WriteFiles: return Settings.bWriteFiles ? 1.0 : 0.0;
+		case ESetting::ShaderHitchLog: return Settings.bShaderHitchLog ? 1.0 : 0.0;
 		default: return 0.0;
 		}
 	}
@@ -83,6 +86,7 @@ namespace TickProfiler
 		case ESetting::MaxHitchLinesPerMinute: Settings.MaxHitchLogLinesPerMinute = static_cast<int32>(Value); break;
 		case ESetting::DiskCapMB: Settings.DiskCapMB = static_cast<int64>(Value); break;
 		case ESetting::WriteFiles: Settings.bWriteFiles = Value != 0.0; break;
+		case ESetting::ShaderHitchLog: Settings.bShaderHitchLog = Value != 0.0; break;
 		default: break;
 		}
 	}

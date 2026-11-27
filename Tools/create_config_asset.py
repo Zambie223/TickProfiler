@@ -41,6 +41,9 @@ SETTINGS = [
      "Total size of Logs/TickProfiler. The oldest data is deleted first. Applies at the next start."),
     ("WriteFiles", "bool", True, "Write data files",
      "Write the data files under Logs/TickProfiler. The log summaries are written either way. Applies at the next start."),
+    ("ShaderHitchLog", "bool", True, "Detect shader compile hitches (games only)",
+     "In a game (not a dedicated server), counts the engine's shader compile hitches.
+This raises the engine's LogPSOHitching log to Verbose: one line per hitch in FactoryGame.log."),
 ]
 
 PROPERTY_CLASSES = {"int": "BP_ConfigPropertyInteger", "float": "BP_ConfigPropertyFloat", "bool": "BP_ConfigPropertyBool"}

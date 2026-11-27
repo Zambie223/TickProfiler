@@ -11,7 +11,8 @@ class UWorld;
  *
  * A failed SML hook is fatal, so every hook can be skipped by name with -TickProfilerSkipHooks=Name1,Name2
  * (or -TickProfilerSkipHooks=All). Names: WorldTick, TickGroups, ActorTick, ComponentTick, FactoryTick, Timers,
- * Tickables, Latent, Streaming, EndOfFrame, GC, Save, ReplicateActor, Net.
+ * Tickables, Latent, Streaming, EndOfFrame, GC, Save, CoreTicker, ReplicateActor, Net; in a rendering game also
+ * RenderWait, Slate, Viewport, BlockingLoad, RenderFlush.
  */
 class FTickProfilerHooks
 {
@@ -20,6 +21,7 @@ public:
 
 private:
 	static bool ShouldInstall(const TCHAR* Name);
+	static void InstallClientHooks();
 	static void InstallNetHooks(UWorld* World, ELevelTick TickType, float DeltaSeconds);
 
 	static TSet<FString> Skip;

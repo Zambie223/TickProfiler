@@ -27,6 +27,8 @@ namespace TickProfiler
 		bool bSampleHost = true;
 		/** At most this many hitch lines per minute in FactoryGame.log (all of them still go to hitches.jsonl). */
 		int32 MaxHitchLogLinesPerMinute = 20;
+		/** Rendering game only: count the engine's shader (PSO) creation hitches by turning LogPSOHitching up to Verbose. */
+		bool bShaderHitchLog = true;
 	};
 
 	struct FFrameRecord
@@ -44,8 +46,16 @@ namespace TickProfiler
 		uint64 ReplicationBits = 0;
 		uint32 GarbageCollections = 0;
 		double GarbageCollectMs = 0.0;
-		/** Frame work inside neither the world tick (UWorld::Tick) nor the core ticker: engine-loop work no hook times. */
+		/** Game-thread frame work outside every timed phase: engine-loop work no hook times. */
 		double UntimedMs = 0.0;
+		// Rendering game only (0 elsewhere). The engine's last finished values; the render side trails by 1-2 frames.
+		double GameThreadMs = 0.0;
+		double RenderThreadMs = 0.0;
+		double RhiThreadMs = 0.0;
+		double GpuMs = 0.0;
+		/** Shader (PSO) creation hitch lines logged during this frame, and the longest one. */
+		uint32 ShaderHitches = 0;
+		double ShaderHitchMaxMs = 0.0;
 	};
 
 	struct FClassStat
@@ -130,6 +140,10 @@ namespace TickProfiler
 		void OnWorldPostActorTick(UWorld* World, ELevelTick TickType, float DeltaSeconds);
 		void OnPreGarbageCollect();
 		void OnPostGarbageCollect();
+		void OnPreLoadMap(const FString& MapName);
+		void OnPostLoadMap(UWorld* World);
+		/** Ends a map load span: one mark with its totals. */
+		void FinishLoad();
 
 		void MergeSlots();
 		void StartSession(UWorld* World);
@@ -142,6 +156,7 @@ namespace TickProfiler
 		void EmitSummary();
 		void EmitNet();
 		void EmitSnapshot();
+		void EmitFrametimes(double NowSeconds);
 		void HandleHitch(const FFrameRecord& Frame);
 
 		static FString DescribeObject(const FObjKey& Key, FString& OutClassName);
@@ -196,6 +211,11 @@ namespace TickProfiler
 		double SummaryIdleMs = 0.0;
 		double SummaryUntimedMs = 0.0;
 		double SummaryUntimedMaxMs = 0.0;
+		double SummaryGameThreadMs = 0.0;
+		double SummaryRenderThreadMs = 0.0;
+		double SummaryRhiThreadMs = 0.0;
+		double SummaryGpuMs = 0.0;
+		uint32 SummaryShaderHitches = 0;
 		int32 SummaryHitches = 0;
 		double SummaryWorstHitchMs = 0.0;
 		FString SummaryWorstHitchUtc;
@@ -203,6 +223,9 @@ namespace TickProfiler
 		TMap<FStatKey, FClassStat> WindowClasses;
 		TMap<FObjKey, FObjectStat> WindowObjects;
 		double WindowStart = 0.0;
+		/** Frame periods by log-spaced bin (bin i covers FrametimeBinRatio^i .. ^(i+1) ms) since FrametimeStart. */
+		TMap<int32, uint32> FrametimeBins;
+		double FrametimeStart = 0.0;
 		double NextNet = 0.0;
 		double NextSnapshot = 0.0;
 		bool bSnapshotRequested = false;
@@ -220,7 +243,17 @@ namespace TickProfiler
 		int32 HitchLogLinesThisMinute = 0;
 		int32 HitchLogSuppressed = 0;
 
-		// Target frame time (dedicated server tick rate cap), 0 if unknown/uncapped.
+		// A map load: from PreLoadMap to the end of the frame in which PostLoadMapWithWorld ran. Its frames are not
+		// counted (no frame stats, no hitches); the load is written as one mark instead.
+		bool bLoading = false;
+		bool bLoadEndPending = false;
+		FString LoadMapName;
+		double LoadStartSeconds = 0.0;
+		double LoadBlockingMs = 0.0;
+		uint32 LoadShaderHitches = 0;
+		uint32 LoadFrames = 0;
+
+		// Target frame rate: the dedicated server's tick rate cap, or a game's frame cap (t.MaxFPS); 0 if uncapped.
 		double TargetHz = 0.0;
 		int32 MaxClientRate = 0;
 		int32 MaxInternetClientRate = 0;
@@ -231,6 +264,6 @@ namespace TickProfiler
 		uint64 TotalKindCalls[NumObjKinds] = {};
 		bool bReportedSilentPhases = false;
 		double ProfilerSelfMs = 0.0;
-		FDelegateHandle BeginFrameHandle, EndFrameHandle, WorldTickStartHandle, PostActorTickHandle, PreGCHandle, PostGCHandle;
+		FDelegateHandle BeginFrameHandle, EndFrameHandle, WorldTickStartHandle, PostActorTickHandle, PreGCHandle, PostGCHandle, PreLoadMapHandle, PostLoadMapHandle;
 	};
 }

@@ -40,6 +40,17 @@ namespace TickProfiler
 		SaveWorld,
 		/** The engine's core ticker (FTSTicker): HTTP and the server API, online services, other periodic engine work. Runs outside the world tick. */
 		CoreTicker,
+		// Frame stages outside the world tick, timed on a rendering game only (single player, listen host, client).
+		/** The game thread waiting for the render thread / RHI / GPU at the end of the frame (FFrameEndSync::Sync). */
+		RenderWait,
+		/** Slate: input, UI widgets and their paint (FSlateApplication::Tick, two calls per frame). */
+		Slate,
+		/** Viewport drawing on the game thread: scene setup handed to the render thread (UGameEngine::RedrawViewports). */
+		ViewportDraw,
+		/** The game thread waiting for packages to load (FlushAsyncLoading). May run inside another stage. */
+		BlockingLoad,
+		/** The game thread waiting for the render thread to finish all queued work (FlushRenderingCommands). */
+		RenderFlush,
 		ProfilerSelf,
 		Count
 	};
@@ -65,8 +76,16 @@ namespace TickProfiler
 	void AddPhaseTime(EPhase Phase, uint64 Cycles);
 	/** Drains the phase accumulators (game thread, once per frame). */
 	void DrainPhases(double OutMs[NumPhases], uint32 OutCalls[NumPhases]);
+	/**
+	 * Game-thread time inside any timed phase since the last call, counting nested phases once (a tick group inside the
+	 * world tick, a blocking load inside an actor tick). Frame work minus this is "untimed". Game thread, once per frame.
+	 */
+	double DrainGameThreadTimedMs();
 
-	/** Times the outermost call of a phase on the current thread. */
+	/**
+	 * Times the outermost call of a phase on the current thread. On the game thread it also adds to the timed-time
+	 * total, once for the outermost scope of any phase.
+	 */
 	struct FPhaseScope
 	{
 		explicit FPhaseScope(EPhase InPhase);
@@ -77,6 +96,8 @@ namespace TickProfiler
 		EPhase Phase;
 		bool bActive = false;
 		bool bCounted = false;
+		bool bGameThread = false;
+		bool bOutermostOnGameThread = false;
 	};
 
 	struct FAcc

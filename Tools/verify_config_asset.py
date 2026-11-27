@@ -18,6 +18,7 @@ EXPECTED = {
     "MaxHitchLinesPerMinute": ("BP_ConfigPropertyInteger_C", 20),
     "DiskCapMB": ("BP_ConfigPropertyInteger_C", 256),
     "WriteFiles": ("BP_ConfigPropertyBool_C", True),
+    "ShaderHitchLog": ("BP_ConfigPropertyBool_C", True),
 }
 
 cls = unreal.load_class(None, f"/{MOD}/TickProfilerConfiguration.TickProfilerConfiguration_C")

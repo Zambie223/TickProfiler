@@ -43,7 +43,8 @@ namespace TickProfiler
 		double KindGameThreadMs[NumObjKinds] = {};
 		double KindWorkerMs[NumObjKinds] = {};
 		uint32 KindCalls[NumObjKinds] = {};
-		uint64 ReplicationBits = 0;
+		/** Per kind, see FAcc::Extra: bits written for replication, actors spawned for net receive. */
+		uint64 KindExtra[NumObjKinds] = {};
 		uint32 GarbageCollections = 0;
 		double GarbageCollectMs = 0.0;
 		/** Game-thread frame work outside every timed phase: engine-loop work no hook times. */
@@ -185,7 +186,13 @@ namespace TickProfiler
 		uint32 FrameGarbageCollections = 0;
 		double FrameGarbageCollectMs = 0.0;
 		double GarbageCollectStart = 0.0;
-		TMap<FStatKey, uint64> FrameClassCycles;
+		/** Per class this frame: time and the kind's extra (for the hitch line and the worst-frame value). */
+		struct FFrameClass
+		{
+			uint64 Cycles = 0;
+			uint64 Extra = 0;
+		};
+		TMap<FStatKey, FFrameClass> FrameClasses;
 		struct FClassInfo
 		{
 			FString Name;
@@ -197,7 +204,7 @@ namespace TickProfiler
 		double FrameKindGameThreadMs[NumObjKinds] = {};
 		double FrameKindWorkerMs[NumObjKinds] = {};
 		uint32 FrameKindCalls[NumObjKinds] = {};
-		uint64 FrameReplicationBits = 0;
+		uint64 FrameKindExtra[NumObjKinds] = {};
 
 		// Windows.
 		TArray<FFrameRecord> SecondFrames;

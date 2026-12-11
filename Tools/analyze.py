@@ -355,6 +355,14 @@ def report(data, say):
         if not game:
             say(f"- Replication: {statistics.mean(num(r, 'repl_ms') for r in frames):.2f} ms/frame, {statistics.mean(num(r, 'repl_actors') for r in frames):.0f} actor updates/s, "
                 f"{statistics.mean(num(r, 'repl_kbits') for r in frames):.0f} kbit/s.")
+        if "recv_ms" in frames[0]:
+            # Level 2 only; sessions from before 0.2.0 have no such columns.
+            recv = [num(r, "recv_ms") for r in frames]
+            new_actors = sum(num(r, "recv_new_actors") for r in frames)
+            busiest = max(frames, key=lambda r: num(r, "recv_ms"))
+            say(f"- Network receive (processing received actor data): {statistics.mean(recv):.2f} ms/frame avg, busiest second "
+                f"{num(busiest, 'recv_ms'):.2f} ms/frame at {num(busiest, 'uptime_s'):.0f} s; {new_actors:.0f} actors spawned from received data"
+                + (" (in a game: buildings and vehicles coming into range, and the world sent on joining)." if game else "."))
         gcs = sum(num(r, "gc_count") for r in frames)
         say(f"- Garbage collections: {gcs:.0f}; players (max) {max(num(r, 'players') for r in frames):.0f}.")
         if "shader_hitches" in frames[0]:
@@ -387,7 +395,7 @@ def report(data, say):
             acc[key][1] += num(row, "gt_ms_per_s") * window
             acc[key][2] += num(row, "calls_per_s") * window
             acc[key][3] = max(acc[key][3], num(row, "max_frame_ms"))
-            acc[key][4] += num(row, "kbits_per_s") * window
+            acc[key][4] += num(row, "new_actors_per_s") * window  # net_receive rows only; 0 or absent otherwise
         windows = {}
         for row in classes:
             windows[(row["uptime_s"], row["kind"])] = num(row, "window_s")
@@ -400,6 +408,14 @@ def report(data, say):
         for rank, ((kind, name, origin), values) in enumerate(ranked, 1):
             span = total_window[kind] or 1.0
             say(f"| {rank} | {kind} | {name} | {origin} | {values[0] / span:.2f} | {values[1] / span:.2f} | {values[2] / span:.0f} | {values[3]:.1f} |")
+        received = sorted(((key, values) for key, values in acc.items() if key[0] == "net_receive"),
+                          key=lambda kv: -kv[1][0])[:10]
+        if received:
+            say("")
+            say("Network receive by class (on a game client, what actors coming into range cost). Totals count only the windows where "
+                "the class was among the top classes written to classes.csv, so they are lower bounds:")
+            for (kind, name, origin), values in received:
+                say(f"- {name} [{origin}]: {values[0] / 1000:.2f} s total, {values[4]:.0f} spawned, worst frame {values[3]:.1f} ms")
         by_origin = Counter()
         for (kind, name, origin), values in acc.items():
             by_origin[origin] += values[0] / (total_window[kind] or 1.0)

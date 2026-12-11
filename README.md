@@ -14,13 +14,13 @@ The dedicated server ships as a Shipping build, and Unreal's own profilers (Unre
 |---|---|---|
 | 0 | nothing (paused) | none |
 | 1 basic | time per frame stage: each tick group, timers, tickable objects, latent actions, level streaming, network receive/send/replication, factory tick, garbage collection, saving, the engine's core ticker (HTTP and the server API), and the frame work no hook sees ("untimed") | negligible |
-| 2 detailed (default) | + time and call counts per class of actor tick, component tick and actor replication (with bits sent), per-connection network stats, periodic counts of actors by class | about two timestamps per ticking object; the mod reports its own cost |
+| 2 detailed (default) | + time and call counts per class of actor tick, component tick, actor replication (with bits sent) and network receive (with the number of actors it spawned), per-connection network stats, periodic counts of actors by class | about two timestamps per ticking object; the mod reports its own cost |
 | 3 extreme | + the same per individual object, with its location (finds one broken machine or stuck vehicle) | higher; for short captures |
 
 At every level it also records:
 - **Tick rate:** actual vs. target, and frame work time with the tick-rate sleep excluded.
 - **Hitches:** frames well above normal, with the phases and classes that made them slow.
-- **Host metrics, once per second:** process CPU, system CPU and **steal** (an oversold host), **cgroup CPU throttling** and memory (container limits), RSS, swap, page faults, load.
+- **Host metrics, once per second:** process CPU, system CPU and **steal** (an oversold host), **cgroup CPU throttling** and memory (container limits), RSS, page faults, and on Linux swap and load (Windows has no per-process swap figure; those columns are -1 there).
 - **Once per session:** cores seen by the engine vs. the container's CPU quota, net and tick-rate settings, and the loaded mods.
 
 Measured cost, on a late-game save on a Windows dedicated server at 30 Hz with about 21 ms of frame work: level 2 adds about 0.6 ms per frame (3%) and level 3 about 2 ms (10%) on the game thread, which is what limits the tick rate. Whole-process CPU, with the mod installed vs. not installed, differed by less than the run-to-run noise (about 2%). Your numbers will depend on your save.
@@ -98,7 +98,7 @@ You don't need to edit any file to change a setting. Use whichever of these suit
 
 Every change is also written to `marks.csv`, so the data shows when a setting changed.
 
-For troubleshooting, the launch parameter `-TickProfilerSkipHooks=Name,...` turns off a single measurement if it ever causes a problem. Names: WorldTick, TickGroups, ActorTick, ComponentTick, FactoryTick, Timers, Tickables, Latent, Streaming, EndOfFrame, GC, Save, CoreTicker, ReplicateActor, Net, or All. `TickProfiler.Status` shows how often each stage has run since start.
+For troubleshooting, the launch parameter `-TickProfilerSkipHooks=Name,...` turns off a single measurement if it ever causes a problem. Names: WorldTick, TickGroups, ActorTick, ComponentTick, FactoryTick, Timers, Tickables, Latent, Streaming, EndOfFrame, GC, Save, CoreTicker, ReplicateActor, NetReceive, Net, in the game also RenderWait, Slate, Viewport, BlockingLoad, RenderFlush, or All. `TickProfiler.Status` shows how often each stage has run since start.
 
 ## Privacy
 

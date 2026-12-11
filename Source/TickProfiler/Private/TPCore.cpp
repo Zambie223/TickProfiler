@@ -115,6 +115,7 @@ namespace TickProfiler
 		case EObjKind::ActorTick: return TEXT("actor_tick");
 		case EObjKind::ComponentTick: return TEXT("component_tick");
 		case EObjKind::Replication: return TEXT("replication");
+		case EObjKind::NetReceive: return TEXT("net_receive");
 		default: return TEXT("?");
 		}
 	}

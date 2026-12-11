@@ -181,9 +181,12 @@ namespace TickProfiler
 		FramesHeader += TEXT(",actor_gt_ms,actor_worker_ms,actor_ticks,comp_gt_ms,comp_worker_ms,comp_ticks,repl_ms,repl_actors,repl_kbits,gc_count,gc_ms,hitches,players,level");
 		// Rendering game only (0 on a dedicated server): the engine's per-thread and GPU frame times, shader hitches.
 		FramesHeader += TEXT(",gt_avg_ms,gt_max_ms,rt_avg_ms,rt_max_ms,rhi_avg_ms,rhi_max_ms,gpu_avg_ms,gpu_max_ms,shader_hitches,shader_hitch_frames,shader_hitch_max_ms");
+		// Level 2: processing received actor data, and the actors it spawned (on a client: actors coming into network range).
+		FramesHeader += TEXT(",recv_ms,recv_calls,recv_new_actors");
 		SetFileHeader(EFile::Frames, FramesHeader);
-		SetFileHeader(EFile::Classes, TEXT("time_utc,uptime_s,window_s,kind,class,origin,total_ms_per_s,gt_ms_per_s,worker_ms_per_s,calls_per_s,avg_us,max_call_ms,max_frame_ms,kbits_per_s"));
-		SetFileHeader(EFile::Objects, TEXT("time_utc,uptime_s,window_s,kind,object,class,total_ms_per_s,calls_per_s,avg_us,max_call_ms,kbits_per_s"));
+		// kbits_per_s is for replication rows, new_actors_per_s for net_receive rows; 0 for the other kinds.
+		SetFileHeader(EFile::Classes, TEXT("time_utc,uptime_s,window_s,kind,class,origin,total_ms_per_s,gt_ms_per_s,worker_ms_per_s,calls_per_s,avg_us,max_call_ms,max_frame_ms,kbits_per_s,new_actors_per_s"));
+		SetFileHeader(EFile::Objects, TEXT("time_utc,uptime_s,window_s,kind,object,class,total_ms_per_s,calls_per_s,avg_us,max_call_ms,kbits_per_s,new_actors_per_s"));
 		SetFileHeader(EFile::Net, TEXT("time_utc,uptime_s,connection,player,ping_ms,in_kbytes_s,out_kbytes_s,in_packets_s,out_packets_s,in_lost,out_lost,queued_kbytes,net_speed_kbytes_s,saturated"));
 		SetFileHeader(EFile::Marks, TEXT("time_utc,uptime_s,source,text"));
 
@@ -621,13 +624,12 @@ namespace TickProfiler
 				const double Ms = CyclesToMs(Acc.Cycles);
 				(Slot.bGameThread ? FrameKindGameThreadMs[Kind] : FrameKindWorkerMs[Kind]) += Ms;
 				FrameKindCalls[Kind] += Acc.Calls;
-				if (Key.Kind == EObjKind::Replication)
-				{
-					FrameReplicationBits += Acc.Extra;
-				}
+				FrameKindExtra[Kind] += Acc.Extra;
 				TotalKindCalls[Kind] += Acc.Calls;
 				const FStatKey StatKey{InternClass(Key.Class), Key.Kind};
-				FrameClassCycles.FindOrAdd(StatKey) += Acc.Cycles;
+				FFrameClass& FrameClass = FrameClasses.FindOrAdd(StatKey);
+				FrameClass.Cycles += Acc.Cycles;
+				FrameClass.Extra += Acc.Extra;
 				for (TMap<FStatKey, FClassStat>* Target : {&WindowClasses, &SummaryClasses})
 				{
 					FClassStat& Stat = Target->FindOrAdd(StatKey);
@@ -709,11 +711,11 @@ namespace TickProfiler
 			Frame.KindGameThreadMs[Kind] = FrameKindGameThreadMs[Kind];
 			Frame.KindWorkerMs[Kind] = FrameKindWorkerMs[Kind];
 			Frame.KindCalls[Kind] = FrameKindCalls[Kind];
+			Frame.KindExtra[Kind] = FrameKindExtra[Kind];
 			FrameKindGameThreadMs[Kind] = FrameKindWorkerMs[Kind] = 0.0;
 			FrameKindCalls[Kind] = 0;
+			FrameKindExtra[Kind] = 0;
 		}
-		Frame.ReplicationBits = FrameReplicationBits;
-		FrameReplicationBits = 0;
 		Frame.GarbageCollections = FrameGarbageCollections;
 		Frame.GarbageCollectMs = FrameGarbageCollectMs;
 		FrameGarbageCollections = 0;
@@ -735,22 +737,22 @@ namespace TickProfiler
 			{
 				FinishLoad();
 			}
-			FrameClassCycles.Reset();
+			FrameClasses.Reset();
 			return;
 		}
 		if (!bSessionStarted || Level <= 0)
 		{
-			FrameClassCycles.Reset();
+			FrameClasses.Reset();
 			return;
 		}
 
-		for (const TPair<FStatKey, uint64>& Pair : FrameClassCycles)
+		for (const TPair<FStatKey, FFrameClass>& Pair : FrameClasses)
 		{
 			for (TMap<FStatKey, FClassStat>* Target : {&WindowClasses, &SummaryClasses})
 			{
 				if (FClassStat* Stat = Target->Find(Pair.Key))
 				{
-					Stat->MaxFrameCycles = FMath::Max(Stat->MaxFrameCycles, Pair.Value);
+					Stat->MaxFrameCycles = FMath::Max(Stat->MaxFrameCycles, Pair.Value.Cycles);
 				}
 			}
 		}
@@ -776,7 +778,7 @@ namespace TickProfiler
 		{
 			HandleHitch(Frame);
 		}
-		FrameClassCycles.Reset();
+		FrameClasses.Reset();
 
 		const double Now = Frame.EndSeconds;
 		if (Now - SecondStart >= 1.0)
@@ -832,9 +834,9 @@ namespace TickProfiler
 		Phases.Sort([](const TPair<double, int32>& A, const TPair<double, int32>& B) { return A.Key > B.Key; });
 
 		TArray<TPair<uint64, FStatKey>> Top;
-		for (const TPair<FStatKey, uint64>& Pair : FrameClassCycles)
+		for (const TPair<FStatKey, FFrameClass>& Pair : FrameClasses)
 		{
-			Top.Emplace(Pair.Value, Pair.Key);
+			Top.Emplace(Pair.Value.Cycles, Pair.Key);
 		}
 		Top.Sort([](const TPair<uint64, FStatKey>& A, const TPair<uint64, FStatKey>& B) { return A.Key > B.Key; });
 		if (Top.Num() > HitchTopClasses)
@@ -870,11 +872,24 @@ namespace TickProfiler
 			const FClassInfo& Info = ClassInfos[Key.ClassId];
 			const FString& Name = Info.Name;
 			const double Ms = CyclesToMs(Top[Index].Key);
-			Json += FString::Printf(TEXT("%s{\"class\":\"%s\",\"origin\":\"%s\",\"kind\":\"%s\",\"ms\":%.2f}"),
-				Index ? TEXT(",") : TEXT(""), *JsonEscape(Name), *JsonEscape(Info.Origin), GetKindName(Key.Kind), Ms);
+			const uint64 NewActors = Key.Kind == EObjKind::NetReceive ? FrameClasses[Key].Extra : 0;
+			Json += FString::Printf(TEXT("%s{\"class\":\"%s\",\"origin\":\"%s\",\"kind\":\"%s\",\"ms\":%.2f%s}"),
+				Index ? TEXT(",") : TEXT(""), *JsonEscape(Name), *JsonEscape(Info.Origin), GetKindName(Key.Kind), Ms,
+				Key.Kind == EObjKind::NetReceive ? *FString::Printf(TEXT(",\"new_actors\":%llu"), NewActors) : TEXT(""));
 			if (Index < 5)
 			{
-				TopText += FString::Printf(TEXT("%s%s %.1f"), Index ? TEXT(", ") : TEXT(""), *Name, Ms);
+				// Ticks are the usual entry and stay unlabelled; other kinds say what the time was spent on, so a class
+				// that was replicated or received is not read as a slow tick.
+				FString KindText;
+				if (Key.Kind == EObjKind::Replication)
+				{
+					KindText = TEXT(" (replicated)");
+				}
+				else if (Key.Kind == EObjKind::NetReceive)
+				{
+					KindText = NewActors ? FString::Printf(TEXT(" (received, %llu new)"), NewActors) : FString(TEXT(" (received)"));
+				}
+				TopText += FString::Printf(TEXT("%s%s%s %.1f"), Index ? TEXT(", ") : TEXT(""), *Name, *KindText, Ms);
 			}
 		}
 		Json += TEXT("]}");
@@ -899,7 +914,7 @@ namespace TickProfiler
 			Tags += TEXT(" [GC]");
 		}
 		const FString Text = FString::Printf(TEXT("HITCH %.0f ms (threshold %.0f)%s | phases ms: %s | top: %s"),
-			Frame.WorkMs, GetHitchThresholdMs(), *Tags, *PhaseText, TopText.IsEmpty() ? (GetLevel() >= 2 ? TEXT("(no actor or component ticks timed in this frame)") : TEXT("(per-class data needs level 2)")) : *TopText);
+			Frame.WorkMs, GetHitchThresholdMs(), *Tags, *PhaseText, TopText.IsEmpty() ? (GetLevel() >= 2 ? TEXT("(no per-class work timed in this frame)") : TEXT("(per-class data needs level 2)")) : *TopText);
 		RecentHitches.Add(FHitch{Utc, Output.GetUptime(), Frame.WorkMs, Text});
 		if (RecentHitches.Num() > MaxRecentHitches)
 		{
@@ -941,7 +956,7 @@ namespace TickProfiler
 		double PhaseSum[NumPhases] = {}, PhaseMax[NumPhases] = {};
 		double KindGt[NumObjKinds] = {}, KindWorker[NumObjKinds] = {};
 		uint64 KindCalls[NumObjKinds] = {};
-		uint64 ReplBits = 0;
+		uint64 KindExtra[NumObjKinds] = {};
 		uint32 GcCount = 0;
 		double GcMs = 0;
 		int32 Hitches = 0;
@@ -967,8 +982,8 @@ namespace TickProfiler
 				KindGt[Kind] += Frame.KindGameThreadMs[Kind];
 				KindWorker[Kind] += Frame.KindWorkerMs[Kind];
 				KindCalls[Kind] += Frame.KindCalls[Kind];
+				KindExtra[Kind] += Frame.KindExtra[Kind];
 			}
-			ReplBits += Frame.ReplicationBits;
 			GcCount += Frame.GarbageCollections;
 			GcMs += Frame.GarbageCollectMs;
 			Hitches += Frame.WorkMs > Threshold ? 1 : 0;
@@ -1007,10 +1022,12 @@ namespace TickProfiler
 			Row += FString::Printf(TEXT(",%.3f,%.3f,%llu,%.3f,%.3f,%llu,%.3f,%llu,%.1f,%u,%.2f,%d,%d,%d"),
 				KindGt[Actor] / Frames, KindWorker[Actor] / Frames, KindCalls[Actor],
 				KindGt[Comp] / Frames, KindWorker[Comp] / Frames, KindCalls[Comp],
-				(KindGt[Repl] + KindWorker[Repl]) / Frames, KindCalls[Repl], ReplBits / 1000.0 / Elapsed,
+				(KindGt[Repl] + KindWorker[Repl]) / Frames, KindCalls[Repl], KindExtra[Repl] / 1000.0 / Elapsed,
 				GcCount, GcMs, Hitches, CountPlayers(TrackedWorld.Get()), GetLevel());
 			Row += FString::Printf(TEXT(",%.3f,%.2f,%.3f,%.2f,%.3f,%.2f,%.3f,%.2f,%u,%u,%.1f"),
 				GtSum / Frames, GtMax, RtSum / Frames, RtMax, RhiSum / Frames, RhiMax, GpuSum / Frames, GpuMax, ShaderHitches, ShaderFrames, ShaderMaxMs);
+			const int32 Recv = static_cast<int32>(EObjKind::NetReceive);
+			Row += FString::Printf(TEXT(",%.3f,%llu,%llu"), (KindGt[Recv] + KindWorker[Recv]) / Frames, KindCalls[Recv], KindExtra[Recv]);
 			Output.Write(EFile::Frames, MoveTemp(Row));
 		}
 		SecondFrames.Reset();
@@ -1068,11 +1085,13 @@ namespace TickProfiler
 				for (const TPair<FStatKey, FClassStat>* Pair : Top)
 				{
 					const FClassStat& Stat = Pair->Value;
-					Output.Write(EFile::Classes, FString::Printf(TEXT("%s,%.1f,%s,%s,%s,%.3f,%.3f,%.3f,%.1f,%.2f,%.3f,%.3f,%.1f"),
+					Output.Write(EFile::Classes, FString::Printf(TEXT("%s,%.1f,%s,%s,%s,%.3f,%.3f,%.3f,%.1f,%.2f,%.3f,%.3f,%.1f,%.2f"),
 						*Time, Window, GetKindName(Pair->Key.Kind), *CsvEscape(Stat.Name), *CsvEscape(Stat.Origin),
 						CyclesToMs(Stat.TotalCycles()) / Window, CyclesToMs(Stat.GameThreadCycles) / Window, CyclesToMs(Stat.WorkerCycles) / Window,
 						Stat.Calls / Window, Stat.Calls ? CyclesToMs(Stat.TotalCycles()) * 1000.0 / Stat.Calls : 0.0,
-						CyclesToMs(Stat.MaxCallCycles), CyclesToMs(Stat.MaxFrameCycles), Stat.Extra / 1000.0 / Window));
+						CyclesToMs(Stat.MaxCallCycles), CyclesToMs(Stat.MaxFrameCycles),
+						Pair->Key.Kind == EObjKind::Replication ? Stat.Extra / 1000.0 / Window : 0.0,
+						Pair->Key.Kind == EObjKind::NetReceive ? Stat.Extra / Window : 0.0));
 				}
 			}
 			if (GetLevel() >= 3)
@@ -1091,11 +1110,13 @@ namespace TickProfiler
 					for (int32 Index = 0; Index < FMath::Min(Top.Num(), Settings.TopN); ++Index)
 					{
 						const FObjectStat& Stat = Top[Index]->Value;
-						Output.Write(EFile::Objects, FString::Printf(TEXT("%s,%.1f,%s,%s,%s,%.3f,%.1f,%.2f,%.3f,%.1f"),
+						Output.Write(EFile::Objects, FString::Printf(TEXT("%s,%.1f,%s,%s,%s,%.3f,%.1f,%.2f,%.3f,%.1f,%.2f"),
 							*Time, Window, GetKindName(static_cast<EObjKind>(Kind)), *CsvEscape(Stat.Name), *CsvEscape(Stat.ClassName),
 							CyclesToMs(Stat.TotalCycles()) / Window, Stat.Calls / Window,
 							Stat.Calls ? CyclesToMs(Stat.TotalCycles()) * 1000.0 / Stat.Calls : 0.0,
-							CyclesToMs(Stat.MaxCallCycles), Stat.Extra / 1000.0 / Window));
+							CyclesToMs(Stat.MaxCallCycles),
+							Kind == static_cast<int32>(EObjKind::Replication) ? Stat.Extra / 1000.0 / Window : 0.0,
+							Kind == static_cast<int32>(EObjKind::NetReceive) ? Stat.Extra / Window : 0.0));
 					}
 				}
 			}
@@ -1180,7 +1201,8 @@ namespace TickProfiler
 						++Rank, *Stat.Name, *Stat.Origin, GetKindName(Pair->Key.Kind),
 						CyclesToMs(Stat.TotalCycles()) / Window, CyclesToMs(Stat.GameThreadCycles) / Window, CyclesToMs(Stat.WorkerCycles) / Window,
 						Stat.Calls / Window, Stat.Calls ? CyclesToMs(Stat.TotalCycles()) * 1000.0 / Stat.Calls : 0.0, CyclesToMs(Stat.MaxFrameCycles),
-						Pair->Key.Kind == EObjKind::Replication ? *FString::Printf(TEXT(", %.1f kbit/s"), Stat.Extra / 1000.0 / Window) : TEXT("")));
+						Pair->Key.Kind == EObjKind::Replication ? *FString::Printf(TEXT(", %.1f kbit/s"), Stat.Extra / 1000.0 / Window)
+						: Pair->Key.Kind == EObjKind::NetReceive ? *FString::Printf(TEXT(", %.2f new actors/s"), Stat.Extra / Window) : TEXT("")));
 				}
 			}
 			Lines.Add(FString::Printf(TEXT("Hitches: %d%s. Profiler's own game-thread cost: %.2f ms/frame (excludes the hook call overhead)."),

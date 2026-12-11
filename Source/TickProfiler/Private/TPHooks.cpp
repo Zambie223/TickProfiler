@@ -15,6 +15,7 @@
 #include "GameFramework/Actor.h"
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
+#include "Net/DataBunch.h"
 #include "Framework/Application/SlateApplication.h"
 #include "Patching/NativeHookManager.h"
 #include "RenderingThread.h"
@@ -38,6 +39,40 @@ namespace
 	void Announce(const TCHAR* Name)
 	{
 		UE_LOG(LogTickProfiler, Display, TEXT("Installing hook %s (skip it with -TickProfilerSkipHooks=%s if it fails)"), Name, Name);
+	}
+
+	/** Receive calls running on this thread: only the outermost is timed, so a nested one is not counted twice. */
+	thread_local int32 GNetReceiveDepth = 0;
+
+	/**
+	 * Times one receive call on an actor channel and records it for the channel's actor, counting it as a new actor if
+	 * the call spawned one. A channel that has no actor before the call is opening, but opening does not always spawn:
+	 * it finds an actor placed in the level, or one that went dormant and is waking up (common for buildables). An actor
+	 * spawned in this frame has an age of 0, because CreationTime is the world time at spawn and world time only moves
+	 * between frames.
+	 */
+	template <typename TCall>
+	void TimeNetReceive(const UActorChannel* Channel, TCall&& Call)
+	{
+		if (GetLevel() < 2 || GNetReceiveDepth > 0)
+		{
+			Call();
+			return;
+		}
+		const AActor* Before = Channel->Actor;
+		++GNetReceiveDepth;
+		const uint64 Start = FPlatformTime::Cycles64();
+		Call();
+		const uint64 Cycles = FPlatformTime::Cycles64() - Start;
+		--GNetReceiveDepth;
+		const AActor* After = Channel->Actor;
+		// A close bunch can clear the channel's actor; the time then belongs to the actor it had. Garbage collection does
+		// not run inside the call, so that actor is still in memory even if it was destroyed.
+		if (const AActor* Target = After ? After : Before)
+		{
+			const bool bSpawned = Before == nullptr && After != nullptr && After->GetGameTimeSinceCreation() <= 0.0f;
+			RecordObject(EObjKind::NetReceive, Target, Cycles, bSpawned ? 1 : 0);
+		}
 	}
 
 	EPhase TickGroupPhase(const ETickingGroup Group)
@@ -252,6 +287,27 @@ void FTickProfilerHooks::Install()
 			RecordObject(EObjKind::Replication, Actor, FPlatformTime::Cycles64() - Start, Bits > 0 ? static_cast<uint64>(Bits) : 0);
 		});
 		FCollector::Get().NoteHook(TEXT("ReplicateActor"), true);
+	}
+
+	if (ShouldInstall(TEXT("NetReceive")))
+	{
+		// A received bunch is processed in ReceivedBunch, or queued while objects it refers to load and processed later
+		// in ProcessQueuedBunches (called from the channel's tick and from UNetConnection::Tick). Both call
+		// ProcessBunchInternal directly in the shipped build; the exported ProcessBunch wrapper is on neither path.
+		SUBSCRIBE_METHOD_VIRTUAL(UActorChannel::ReceivedBunch, GetMutableDefault<UActorChannel>(), [](auto& Scope, UActorChannel* Self, FInBunch& Bunch)
+		{
+			TimeNetReceive(Self, [&] { Scope(Self, Bunch); });
+		});
+		SUBSCRIBE_METHOD(UActorChannel::ProcessQueuedBunches, [](auto& Scope, UActorChannel* Self)
+		{
+			// Called every tick for channels waiting on objects; with nothing queued it only checks pending GUIDs.
+			if (Self->QueuedBunches.Num() == 0)
+			{
+				return; // forwarded untimed
+			}
+			TimeNetReceive(Self, [&] { Scope(Self); });
+		});
+		FCollector::Get().NoteHook(TEXT("NetReceive"), true);
 	}
 
 	InstallClientHooks();

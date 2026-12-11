@@ -64,6 +64,11 @@ namespace TickProfiler
 		ActorTick,
 		ComponentTick,
 		Replication,
+		/**
+		 * Processing data received for an actor's channel: property updates and RPCs, and the first bunch of a channel,
+		 * which spawns the actor on a client (or finds it, for an actor placed in the level).
+		 */
+		NetReceive,
 		Count
 	};
 	constexpr int32 NumObjKinds = static_cast<int32>(EObjKind::Count);
@@ -104,7 +109,7 @@ namespace TickProfiler
 	{
 		uint64 Cycles = 0;
 		uint64 MaxCycles = 0;
-		/** Kind-specific extra: bits written for replication, 0 otherwise. */
+		/** Kind-specific extra: bits written for replication, actors spawned for net receive, 0 otherwise. */
 		uint64 Extra = 0;
 		uint32 Calls = 0;
 
@@ -160,7 +165,7 @@ namespace TickProfiler
 		FORCEINLINE void Unlock() { bLocked.store(false, std::memory_order_release); }
 	};
 
-	/** Records one actor tick, component tick or actor replication. Object must be alive for the call. */
+	/** Records one actor tick, component tick, actor replication or net receive. Object must be alive for the call. */
 	void RecordObject(EObjKind Kind, const UObject* Object, uint64 Cycles, uint64 Extra = 0);
 
 	/** Visits every thread slot under its lock (game thread). */

@@ -142,8 +142,9 @@ def main():
         say("")
         say("Nesting: `world` contains the tick groups (`tg_*`), timers, tickables, latent actions, streaming, net send/receive and GC. "
             "`factory` and the actor/component ticks run inside a tick group. `net_replicate` runs inside `net_send`. Shares therefore overlap; compare siblings. "
-            "`core_ticker` (HTTP, the server API, online services) and `untimed` (engine-loop work no hook sees, including map loads) are outside `world`; "
-            "`world` + `core_ticker` + `untimed` = all frame work.")
+            "`core_ticker` (HTTP, the server API, online services), on a game client `slate` (UI), `viewport_draw` and `render_wait` "
+            "(waiting for the render thread), and `untimed` (engine-loop work no hook sees, including map loads) are outside `world`; "
+            "together with `world` they add up to all frame work.")
         actor = statistics.mean(num(r, "actor_gt_ms") for r in frames)
         actor_w = statistics.mean(num(r, "actor_worker_ms") for r in frames)
         comp = statistics.mean(num(r, "comp_gt_ms") for r in frames)
@@ -151,6 +152,10 @@ def main():
         say(f"- Actor ticks: {actor:.2f} ms/frame on the game thread, {actor_w:.2f} on workers; component ticks {comp:.2f} / {comp_w:.2f}.")
         say(f"- Replication: {statistics.mean(num(r, 'repl_ms') for r in frames):.2f} ms/frame, {statistics.mean(num(r, 'repl_actors') for r in frames):.0f} actor updates/s, "
             f"{statistics.mean(num(r, 'repl_kbits') for r in frames):.0f} kbit/s.")
+        if "recv_ms" in frames[0]:
+            say(f"- Net receive: {statistics.mean(num(r, 'recv_ms') for r in frames):.2f} ms/frame, "
+                f"{sum(num(r, 'recv_new_actors') for r in frames):.0f} actors created from the network in total "
+                f"(on a game client, buildings and vehicles coming into range).")
         gcs = sum(num(r, "gc_count") for r in frames)
         say(f"- Garbage collections: {gcs:.0f}; players (max) {max(num(r, 'players') for r in frames):.0f}.")
         say("")

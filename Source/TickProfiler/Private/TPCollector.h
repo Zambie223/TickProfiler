@@ -42,9 +42,10 @@ namespace TickProfiler
 		double KindWorkerMs[NumObjKinds] = {};
 		uint32 KindCalls[NumObjKinds] = {};
 		uint64 ReplicationBits = 0;
+		uint32 NetActorsCreated = 0;
 		uint32 GarbageCollections = 0;
 		double GarbageCollectMs = 0.0;
-		/** Frame work inside neither the world tick (UWorld::Tick) nor the core ticker: engine-loop work no hook times. */
+		/** Frame work inside no timed stage outside the world tick (core ticker, and on a client UI, viewport draw and render wait): engine-loop work no hook times. */
 		double UntimedMs = 0.0;
 	};
 
@@ -171,6 +172,8 @@ namespace TickProfiler
 		double FrameGarbageCollectMs = 0.0;
 		double GarbageCollectStart = 0.0;
 		TMap<FStatKey, uint64> FrameClassCycles;
+		/** Actors created this frame per class, for net receive. */
+		TMap<FStatKey, uint64> FrameClassCreated;
 		struct FClassInfo
 		{
 			FString Name;
@@ -183,6 +186,7 @@ namespace TickProfiler
 		double FrameKindWorkerMs[NumObjKinds] = {};
 		uint32 FrameKindCalls[NumObjKinds] = {};
 		uint64 FrameReplicationBits = 0;
+		uint32 FrameNetActorsCreated = 0;
 
 		// Windows.
 		TArray<FFrameRecord> SecondFrames;

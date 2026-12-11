@@ -14,7 +14,7 @@ The dedicated server ships as a Shipping build, and Unreal's own profilers (Unre
 |---|---|---|
 | 0 | nothing (paused) | none |
 | 1 basic | time per frame stage: each tick group, timers, tickable objects, latent actions, level streaming, network receive/send/replication, factory tick, garbage collection, saving, the engine's core ticker (HTTP and the server API), and the frame work no hook sees ("untimed") | negligible |
-| 2 detailed (default) | + time and call counts per class of actor tick, component tick and actor replication (with bits sent), per-connection network stats, periodic counts of actors by class | about two timestamps per ticking object; the mod reports its own cost |
+| 2 detailed (default) | + time and call counts per class of actor tick, component tick, actor replication (with bits sent) and network receive (with the actors it created), per-connection network stats, periodic counts of actors by class | about two timestamps per ticking object; the mod reports its own cost |
 | 3 extreme | + the same per individual object, with its location (finds one broken machine or stuck vehicle) | higher; for short captures |
 
 At every level it also records:
@@ -26,6 +26,8 @@ At every level it also records:
 Measured cost, on a late-game save on a Windows dedicated server at 30 Hz with about 21 ms of frame work: level 2 adds about 0.6 ms per frame (3%) and level 3 about 2 ms (10%) on the game thread, which is what limits the tick rate. Whole-process CPU, with the mod installed vs. not installed, differed by less than the run-to-run noise (about 2%). Your numbers will depend on your save.
 
 On a dedicated server the engine runs every actor and component tick on the game thread, so the per-class times add up directly to the frame time.
+
+**On a game client** (your own game, joined to a server or in single player) it also times the frame work a server doesn't do: the UI (Slate), the game thread's share of drawing the viewport, and waiting for the render thread. Network receive per class shows what it costs to create the buildings and vehicles the server sends as you move into range, and how many of each arrived; on a large factory this is a common cause of frame-rate drops while travelling.
 
 Classes are tagged with their origin (`FactoryGame`/`Engine` native code, `Game` base-game Blueprints, or a mod reference), so a cost from another mod shows up as that mod.
 
@@ -98,7 +100,7 @@ You don't need to edit any file to change a setting. Use whichever of these suit
 
 Every change is also written to `marks.csv`, so the data shows when a setting changed.
 
-For troubleshooting, the launch parameter `-TickProfilerSkipHooks=Name,...` turns off a single measurement if it ever causes a problem. Names: WorldTick, TickGroups, ActorTick, ComponentTick, FactoryTick, Timers, Tickables, Latent, Streaming, EndOfFrame, GC, Save, CoreTicker, ReplicateActor, Net, or All. `TickProfiler.Status` shows how often each stage has run since start.
+For troubleshooting, the launch parameter `-TickProfilerSkipHooks=Name,...` turns off a single measurement if it ever causes a problem. Names: WorldTick, TickGroups, ActorTick, ComponentTick, FactoryTick, Timers, Tickables, Latent, Streaming, EndOfFrame, GC, Save, CoreTicker, ReplicateActor, NetReceive, Net, and on a game client Slate, ViewportDraw, RenderSync, or All. `TickProfiler.Status` shows how often each stage has run since start.
 
 ## Privacy
 

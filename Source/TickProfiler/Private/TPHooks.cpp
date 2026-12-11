@@ -6,6 +6,10 @@
 #include "Components/ActorComponent.h"
 #include "Engine/ActorChannel.h"
 #include "Engine/Engine.h"
+#include "Engine/GameEngine.h"
+#include "Framework/Application/SlateApplication.h"
+#include "Net/DataBunch.h"
+#include "RenderingThread.h"
 #include "Engine/LatentActionManager.h"
 #include "Engine/NetDriver.h"
 #include "Engine/World.h"
@@ -33,6 +37,21 @@ namespace
 	void Announce(const TCHAR* Name)
 	{
 		UE_LOG(LogTickProfiler, Display, TEXT("Installing hook %s (skip it with -TickProfilerSkipHooks=%s if it fails)"), Name, Name);
+	}
+
+	/** Times one actor channel call and attributes it to the channel's actor, counting an actor the call created. */
+	template <typename TCall>
+	void RecordNetReceive(UActorChannel* Channel, TCall&& Call)
+	{
+		const AActor* Before = Channel->Actor;
+		const uint64 Start = FPlatformTime::Cycles64();
+		Call();
+		const uint64 Cycles = FPlatformTime::Cycles64() - Start;
+		const AActor* After = Channel->Actor;
+		if (IsValid(After))
+		{
+			RecordObject(EObjKind::NetReceive, After, Cycles, Before == nullptr ? 1 : 0);
+		}
 	}
 
 	EPhase TickGroupPhase(const ETickingGroup Group)
@@ -247,6 +266,64 @@ void FTickProfilerHooks::Install()
 			RecordObject(EObjKind::Replication, Actor, FPlatformTime::Cycles64() - Start, Bits > 0 ? static_cast<uint64>(Bits) : 0);
 		});
 		FCollector::Get().NoteHook(TEXT("ReplicateActor"), true);
+	}
+
+	if (ShouldInstall(TEXT("NetReceive")))
+	{
+		// Received bunches are processed at once, or queued (while their assets load) and processed later from the
+		// channel's tick; both calls are virtual. A client creates each newly relevant actor inside one of them.
+		SUBSCRIBE_METHOD_VIRTUAL(UActorChannel::ReceivedBunch, GetMutableDefault<UActorChannel>(), [](auto& Scope, UActorChannel* Self, FInBunch& Bunch)
+		{
+			if (GetLevel() < 2)
+			{
+				return;
+			}
+			RecordNetReceive(Self, [&] { Scope(Self, Bunch); });
+		});
+		SUBSCRIBE_METHOD_VIRTUAL(UActorChannel::Tick, GetMutableDefault<UActorChannel>(), [](auto& Scope, UActorChannel* Self)
+		{
+			if (GetLevel() < 2)
+			{
+				return;
+			}
+			RecordNetReceive(Self, [&] { Scope(Self); });
+		});
+		FCollector::Get().NoteHook(TEXT("NetReceive"), true);
+	}
+
+	// A game client's frame also has work outside the world tick that a dedicated server does not do.
+	if (!IsRunningDedicatedServer())
+	{
+		if (ShouldInstall(TEXT("Slate")))
+		{
+			SUBSCRIBE_METHOD(FSlateApplication::Tick, [](auto& Scope, FSlateApplication* Self, ESlateTickType TickType)
+			{
+				FPhaseScope Phase(EPhase::SlateTick);
+				Scope(Self, TickType);
+			});
+			FCollector::Get().NoteHook(TEXT("Slate"), true);
+		}
+
+		if (ShouldInstall(TEXT("ViewportDraw")))
+		{
+			SUBSCRIBE_METHOD_VIRTUAL(UGameEngine::RedrawViewports, GetMutableDefault<UGameEngine>(), [](auto& Scope, UGameEngine* Self, bool bShouldPresent)
+			{
+				FPhaseScope Phase(EPhase::ViewportDraw);
+				Scope(Self, bShouldPresent);
+			});
+			FCollector::Get().NoteHook(TEXT("ViewportDraw"), true);
+		}
+
+		if (ShouldInstall(TEXT("RenderSync")))
+		{
+			// The enum overload; the bool one is deprecated and unused by the engine loop.
+			SUBSCRIBE_METHOD_EXPLICIT(void(*)(FFrameEndSync::EFlushMode), FFrameEndSync::Sync, [](auto& Scope, FFrameEndSync::EFlushMode FlushMode)
+			{
+				FPhaseScope Phase(EPhase::RenderSync);
+				Scope(FlushMode);
+			});
+			FCollector::Get().NoteHook(TEXT("RenderSync"), true);
+		}
 	}
 
 	// The net driver's functions are virtual and the concrete class (IpNetDriver, SteamSockets, ...) is only known once

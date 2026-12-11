@@ -14,6 +14,8 @@ namespace TickProfiler
 		std::atomic<uint64> GPhaseCycles[NumPhases];
 		std::atomic<uint32> GPhaseCalls[NumPhases];
 		thread_local uint8 GPhaseDepth[NumPhases] = {};
+		/** Frame stages entered on this thread; see IsFrameStage. */
+		thread_local int32 GFrameStageDepth = 0;
 
 		FCriticalSection GSlotsLock;
 		TArray<FThreadSlot*> GSlots;
@@ -61,6 +63,9 @@ namespace TickProfiler
 		case EPhase::GarbageCollect: return TEXT("Garbage collection");
 		case EPhase::SaveWorld: return TEXT("Save game");
 		case EPhase::CoreTicker: return TEXT("Core ticker (HTTP, server API, online)");
+		case EPhase::SlateTick: return TEXT("UI (Slate tick)");
+		case EPhase::ViewportDraw: return TEXT("Viewport draw (game thread)");
+		case EPhase::RenderSync: return TEXT("Waiting for the render thread");
 		case EPhase::ProfilerSelf: return TEXT("TickProfiler itself");
 		default: return TEXT("?");
 		}
@@ -90,6 +95,9 @@ namespace TickProfiler
 		case EPhase::GarbageCollect: return TEXT("gc");
 		case EPhase::SaveWorld: return TEXT("save");
 		case EPhase::CoreTicker: return TEXT("core_ticker");
+		case EPhase::SlateTick: return TEXT("slate");
+		case EPhase::ViewportDraw: return TEXT("viewport_draw");
+		case EPhase::RenderSync: return TEXT("render_wait");
 		case EPhase::ProfilerSelf: return TEXT("profiler");
 		default: return TEXT("unknown");
 		}
@@ -102,6 +110,7 @@ namespace TickProfiler
 		case EObjKind::ActorTick: return TEXT("actor_tick");
 		case EObjKind::ComponentTick: return TEXT("component_tick");
 		case EObjKind::Replication: return TEXT("replication");
+		case EObjKind::NetReceive: return TEXT("net_receive");
 		default: return TEXT("?");
 		}
 	}
@@ -122,6 +131,12 @@ namespace TickProfiler
 		}
 	}
 
+	bool IsFrameStage(const EPhase Phase)
+	{
+		return Phase == EPhase::WorldTick || Phase == EPhase::CoreTicker || Phase == EPhase::SlateTick
+			|| Phase == EPhase::ViewportDraw || Phase == EPhase::RenderSync;
+	}
+
 	FPhaseScope::FPhaseScope(const EPhase InPhase)
 		: Phase(InPhase)
 	{
@@ -130,7 +145,9 @@ namespace TickProfiler
 			return;
 		}
 		bCounted = true;
-		if (GPhaseDepth[static_cast<int32>(Phase)]++ == 0)
+		bStage = IsFrameStage(Phase);
+		const bool bInsideStage = bStage && GFrameStageDepth++ > 0;
+		if (GPhaseDepth[static_cast<int32>(Phase)]++ == 0 && !bInsideStage)
 		{
 			bActive = true;
 			Start = FPlatformTime::Cycles64();
@@ -147,6 +164,10 @@ namespace TickProfiler
 		if (bCounted)
 		{
 			--GPhaseDepth[static_cast<int32>(Phase)];
+		}
+		if (bStage)
+		{
+			--GFrameStageDepth;
 		}
 	}
 

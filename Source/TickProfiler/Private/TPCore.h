@@ -40,6 +40,12 @@ namespace TickProfiler
 		SaveWorld,
 		/** The engine's core ticker (FTSTicker): HTTP and the server API, online services, other periodic engine work. Runs outside the world tick. */
 		CoreTicker,
+		/** Slate UI tick and paint. Runs outside the world tick; a game client only. */
+		SlateTick,
+		/** The game thread's share of drawing the viewports (scene setup before the render thread takes over). Outside the world tick. */
+		ViewportDraw,
+		/** The game thread waiting at the end of the frame for the render thread to catch up. Outside the world tick. */
+		RenderSync,
 		ProfilerSelf,
 		Count
 	};
@@ -53,6 +59,8 @@ namespace TickProfiler
 		ActorTick,
 		ComponentTick,
 		Replication,
+		/** Processing a received actor channel bunch: property updates, RPCs and, on a client, creating newly relevant actors. */
+		NetReceive,
 		Count
 	};
 	constexpr int32 NumObjKinds = static_cast<int32>(EObjKind::Count);
@@ -66,7 +74,14 @@ namespace TickProfiler
 	/** Drains the phase accumulators (game thread, once per frame). */
 	void DrainPhases(double OutMs[NumPhases], uint32 OutCalls[NumPhases]);
 
-	/** Times the outermost call of a phase on the current thread. */
+	/**
+	 * The stages that together make up a frame's work: the world tick, the core ticker and, on a game client, UI,
+	 * viewport draw and render wait. One may call another (Slate waits for the render thread, a rendering flush can
+	 * happen inside the world tick), so only the outermost stage on a thread is timed and nested ones stay part of it.
+	 */
+	bool IsFrameStage(EPhase Phase);
+
+	/** Times the outermost call of a phase on the current thread (for a frame stage, only outside every other stage). */
 	struct FPhaseScope
 	{
 		explicit FPhaseScope(EPhase InPhase);
@@ -77,13 +92,14 @@ namespace TickProfiler
 		EPhase Phase;
 		bool bActive = false;
 		bool bCounted = false;
+		bool bStage = false;
 	};
 
 	struct FAcc
 	{
 		uint64 Cycles = 0;
 		uint64 MaxCycles = 0;
-		/** Kind-specific extra: bits written for replication, 0 otherwise. */
+		/** Kind-specific extra: bits written for replication, actors created for net receive, 0 otherwise. */
 		uint64 Extra = 0;
 		uint32 Calls = 0;
 

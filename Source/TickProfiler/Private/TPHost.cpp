@@ -328,7 +328,7 @@ namespace TickProfiler
 			{
 				// On Windows this counts soft faults too; a sudden jump still points at memory pressure.
 				PageFaults = Counters.PageFaultCount;
-				SwapMb = Counters.PagefileUsage / (1024.0 * 1024.0);
+				// Swap stays -1: Windows has no per-process paged-out size (PagefileUsage is the commit charge).
 			}
 		}
 #endif

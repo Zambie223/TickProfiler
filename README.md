@@ -20,7 +20,7 @@ The dedicated server ships as a Shipping build, and Unreal's own profilers (Unre
 At every level it also records:
 - **Tick rate:** actual vs. target, and frame work time with the tick-rate sleep excluded.
 - **Hitches:** frames well above normal, with the phases and classes that made them slow.
-- **Host metrics, once per second:** process CPU, system CPU and **steal** (an oversold host), **cgroup CPU throttling** and memory (container limits), RSS, swap, page faults, load.
+- **Host metrics, once per second:** process CPU, system CPU and **steal** (an oversold host), **cgroup CPU throttling** and memory (container limits), RSS, swap (Linux), page faults, load (Linux).
 - **Once per session:** cores seen by the engine vs. the container's CPU quota, net and tick-rate settings, and the loaded mods.
 
 Measured cost, on a late-game save on a Windows dedicated server at 30 Hz with about 21 ms of frame work: level 2 adds about 0.6 ms per frame (3%) and level 3 about 2 ms (10%) on the game thread, which is what limits the tick rate. Whole-process CPU, with the mod installed vs. not installed, differed by less than the run-to-run noise (about 2%). Your numbers will depend on your save.

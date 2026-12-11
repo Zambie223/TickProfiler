@@ -237,7 +237,8 @@ def main():
             f"iowait {statistics.mean(num(r, 'iowait_pct') for r in host):.1f}%")
         say(f"- cgroup throttling: {sum(1 for t in throttled if t > 0)} of {len(host)} seconds throttled, {sum(throttled) / 1000:.1f} s in total")
         swap = max(num(r, "swap_mb") for r in host)
-        say(f"- Memory: RSS max {max(num(r, 'rss_mb') for r in host):.0f} MB, swap max {swap:.0f} MB, available min {min(num(r, 'avail_phys_mb') for r in host):.0f} MB")
+        swap_text = f"{swap:.0f} MB" if swap >= 0 else "n/a"
+        say(f"- Memory: RSS max {max(num(r, 'rss_mb') for r in host):.0f} MB, swap max {swap_text}, available min {min(num(r, 'avail_phys_mb') for r in host):.0f} MB")
         flags = []
         if statistics.mean(steal) > 5:
             flags.append("high CPU steal: the host machine is oversold; other tenants take CPU time from this server")

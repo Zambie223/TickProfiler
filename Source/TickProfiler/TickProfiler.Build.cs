@@ -46,7 +46,7 @@ public class TickProfiler : ModuleRules
 		});
 
 		// Development aids: busy/stall test commands and the test stage driver. false for every public release.
-		const bool DevCommands = true;
+		const bool DevCommands = false;
 		PublicDefinitions.Add("TICKPROFILER_DEV_COMMANDS=" + (DevCommands ? "1" : "0"));
 	}
 }

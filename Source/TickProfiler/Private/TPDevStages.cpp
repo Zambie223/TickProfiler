@@ -2,7 +2,7 @@
 //
 // TickProfiler.DevStages [quit] waits for a game world, then runs fixed stages that each change one known load
 // (render-thread work, render resolution with the upscaler off, a frame cap, game-thread work, a render flush nested
-// in the world tick, the local chat command, one stall). Each stage start is a mark in marks.csv, so the collector's
+// in the world tick, the local chat command, a line through the game's own console, one stall). Each stage start is a mark in marks.csv, so the collector's
 // own files can be checked stage by stage. With "quit" the game exits after the last stage. The render settings the
 // stages change are put back afterwards.
 
@@ -43,6 +43,8 @@ namespace
 		{TEXT("busy10"), 20.0, TEXT("t.MaxFPS 0;TickProfiler.DevBusy 10")},
 		{TEXT("nested"), 6.0, TEXT("TickProfiler.DevBusy 0;TickProfiler.DevNestedFlush 50")},
 		{TEXT("chat"), 4.0, TEXT("TickProfiler.DevLocalChat /perf client mark stage-driver chat test")},
+		// The game's own console path (what Enter does in the in-game console), not GEngine->Exec.
+		{TEXT("console"), 4.0, TEXT("TickProfiler.DevConsoleLine TickProfiler.Mark stage-driver console test")},
 		{TEXT("stall"), 6.0, TEXT("TickProfiler.DevStall 500")},
 	};
 	constexpr int32 NumStages = UE_ARRAY_COUNT(GStages);

@@ -13,6 +13,9 @@
 #include "GameFramework/PlayerState.h"
 #include "Player/SMLRemoteCallObject.h"
 #include "Containers/Ticker.h"
+#include "Engine/Console.h"
+#include "Engine/Engine.h"
+#include "Engine/GameViewportClient.h"
 #include "RenderingThread.h"
 #include "RHICommandList.h"
 #include "TPTestActor.h"
@@ -300,6 +303,26 @@ namespace
 				return;
 			}
 			Ar.Log(FString::Printf(TEXT("No connected player named '%s'."), *Args[0]));
+		}));
+
+	// The in-game console runs a typed line with UConsole::ConsoleCommand when Enter is released (Console.cpp,
+	// InputKey_InputLine), which goes through the local player controller (AFGPlayerController overrides
+	// ProcessConsoleExec). -ExecCmds and the stage driver reach commands through GEngine->Exec instead, so this hands a
+	// line to the real viewport console: everything a typed line goes through after the keystrokes.
+	FAutoConsoleCommandWithWorldArgsAndOutputDevice GDevConsoleLineCommand(
+		TEXT("TickProfiler.DevConsoleLine"),
+		TEXT("[dev] TickProfiler.DevConsoleLine <line> - runs the line through the game's own console (UConsole::ConsoleCommand), as if typed and Enter pressed."),
+		FConsoleCommandWithWorldArgsAndOutputDeviceDelegate::CreateLambda([](const TArray<FString>& Args, UWorld*, FOutputDevice& Ar)
+		{
+			UConsole* Console = GEngine && GEngine->GameViewport ? GEngine->GameViewport->ViewportConsole.Get() : nullptr;
+			if (!Console || Args.Num() < 1)
+			{
+				UE_LOG(LogTickProfiler, Display, TEXT("[dev] console line: %s"), Console ? TEXT("usage: TickProfiler.DevConsoleLine <line>") : TEXT("NO viewport console in this build"));
+				return;
+			}
+			const FString Line = FString::Join(Args, TEXT(" "));
+			UE_LOG(LogTickProfiler, Display, TEXT("[dev] console line: running '%s' through %s"), *Line, *Console->GetClass()->GetName());
+			Console->ConsoleCommand(Line);
 		}));
 #endif
 }

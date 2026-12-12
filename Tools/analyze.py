@@ -362,7 +362,7 @@ def report(data, say):
             busiest = max(frames, key=lambda r: num(r, "recv_ms"))
             say(f"- Network receive (processing received actor data): {statistics.mean(recv):.2f} ms/frame avg, busiest second "
                 f"{num(busiest, 'recv_ms'):.2f} ms/frame at {num(busiest, 'uptime_s'):.0f} s; {new_actors:.0f} actors spawned from received data"
-                + (" (in a game: buildings and vehicles coming into range, and the world sent on joining)." if game else "."))
+                + (" (in a game: actors coming into range or sent on joining, such as vehicles, creatures and players. Lightweight buildings such as foundations and walls are not actors and are not counted)." if game else "."))
         gcs = sum(num(r, "gc_count") for r in frames)
         say(f"- Garbage collections: {gcs:.0f}; players (max) {max(num(r, 'players') for r in frames):.0f}.")
         if "shader_hitches" in frames[0]:
